@@ -6,7 +6,7 @@
 //! [`decode_from`], the always-`Unsupported` `encode*` family (the crate
 //! is decoder-only), the [`JxlImage`] record and [`DecodeOptions`] /
 //! [`EncodeOptions`] / [`JxlError`]. With the default-on `registry`
-//! feature the [`registry`] module adds the `oxideav-core` adapter
+//! feature the `registry` module adds the `oxideav-core` adapter
 //! (`register`, `make_decoder`, the `VideoFrame` bridge). Everything
 //! below the contract is decode plumbing, `#[doc(hidden)]` where it is
 //! `pub` for the fixture suite and fuzz targets. The remainder of this
