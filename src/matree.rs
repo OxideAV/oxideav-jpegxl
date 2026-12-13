@@ -43,7 +43,7 @@ use crate::begabrac::Begabrac;
 /// to death.
 pub const MAX_MA_TREE_NODES: usize = 1 << 20;
 
-/// Hard cap on the recursion depth of [`decode_subtree`] — i.e. on
+/// Hard cap on the recursion depth of `decode_subtree` — i.e. on
 /// the height of the MA tree. The tree has at most `MAX_MA_TREE_NODES`
 /// nodes, so depth is bounded by that anyway, but Rust's default
 /// thread stack (8 MiB on Linux/macOS) overflows long before then.

@@ -18,7 +18,7 @@
 //! 3. [`crate::block_dequant::decode_block_to_residual_with_llf`] runs
 //!    the F.3 dequant → §I.2.4 LLF-prefix merge → §I.2.3.2 inverse DCT,
 //!    producing the varblock's `R × C` spatial residual block — for
-//!    **every** [`TransformType`], square / non-square / non-DCT alike.
+//!    **every** `TransformType`, square / non-square / non-DCT alike.
 //! 4. [`crate::residual_plane::assemble_three_channel_planes_with_lf`]
 //!    places each block into the per-channel padded plane, and Annex G
 //!    chroma-from-luma restores the X / B planes from Y.

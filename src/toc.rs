@@ -54,7 +54,7 @@ pub struct Toc {
 /// 0-byte size but the slot still occupies a TOC entry. Round 8's
 /// reading skipped HfGlobal for kModular which off-by-oned every
 /// PassGroup index in multi-group kModular frames (synth_320 then
-/// took entries[2] = HfGlobal as PassGroup[0][0] and saw a bogus
+/// took `entries[2]` = HfGlobal as `PassGroup[0][0]` and saw a bogus
 /// 0-byte first PassGroup). Also, HfPass is part of the HfGlobal
 /// section per Annex G.3 Table G.4 — it does NOT contribute additional
 /// TOC entries.

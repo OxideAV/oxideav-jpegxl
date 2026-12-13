@@ -96,7 +96,7 @@
 //! `coefficient_context(k, non_zeros, num_blocks, size, prev,
 //! block_ctx, nb_block_ctx)` Listing C.13 value with the per-pass
 //! offset from [`PerPassHfHeaders::histogram_offset`] and feed the
-//! sum into [`EntropyStream::decode_symbol`] on the
+//! sum into `EntropyStream::decode_symbol` on the
 //! [`HfCoefficientHistograms`] stream.
 //!
 //! Round 252 lands a single typed `HfHistogramDecodeContext` primitive

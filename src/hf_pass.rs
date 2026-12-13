@@ -91,7 +91,7 @@ pub struct HfPass {
     /// Final coefficient order per channel × [`OrderId`] — indexed
     /// `orders[channel][order_id]` with the §C.8.3 channel numbering
     /// (0 = X, 1 = Y, 2 = B). For an order whose `used_orders` bit is
-    /// 0, every channel takes [`natural_coeff_order(o)`]; for a set
+    /// 0, every channel takes `natural_coeff_order(o)`; for a set
     /// bit, THREE §C.3.2 `DecodePermutation()` results are decoded
     /// from the shared stream — one per channel in the §C.8.3 decode
     /// sequence **Y, X, B** — and

@@ -487,7 +487,7 @@ pub struct FrameDecodeParams {
 /// The two published editions differ in the on-the-wire layout of the
 /// `RestorationFilter` bundle (§C.2 → Table J.1 / Table C.9), and the
 /// codestream carries no explicit edition tag, so the caller selects
-/// which table [`RestorationFilter::read`] applies:
+/// which table `RestorationFilter::read` applies:
 ///
 /// * [`RfEdition::V2024`] — ISO/IEC 18181-1:**2024** Annex J, Table J.1.
 ///   The bundle opens with an `all_default` `Bool()` (default `true`);
@@ -499,7 +499,7 @@ pub struct FrameDecodeParams {
 ///
 /// The two layouts consume different numbers of bits, so mis-selecting
 /// the edition shifts the bit cursor and cascades into a corrupt TOC.
-/// [`crate::decode_codestream`] resolves the edition by trial parse
+/// `crate::decode_codestream` resolves the edition by trial parse
 /// (2024 first, then 2021) validated against the resulting TOC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RfEdition {

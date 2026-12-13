@@ -1,7 +1,7 @@
 //! `oxideav-core` registry adapter (the `registry` feature).
 //!
 //! Everything here is a thin layer over the standalone API in
-//! [`crate::api`]:
+//! `crate::api`:
 //!
 //! * [`register`] / [`register_codecs`] install the decoder and the
 //!   Modular encoder into a `RuntimeContext` / `CodecRegistry`;

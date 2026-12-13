@@ -64,7 +64,7 @@
 //!   `i32` channels of [`crate::lf_group::HfMetadata`]. A typical
 //!   driver caches `(kX, kB)` per tile and reuses it for every
 //!   sample in that tile; we expose [`kx_kb_hf`] for the per-tile
-//!   compute and [`apply_hf_sample`] / [`apply_hf_plane_tiled`] for
+//!   compute and [`apply_hf_sample`] / `apply_hf_plane_tiled` for
 //!   the per-sample / per-plane application.
 //! * **Subsampling guard.** The spec says CfL is skipped when "any
 //!   channel is subsampled." This module does not know about the

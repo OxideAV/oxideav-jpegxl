@@ -14,7 +14,7 @@
 //! ANS sub-stream (`is_simple == 0`). The sub-stream's own clustering
 //! step is skipped per D.3.1's "unless only one distribution is to be
 //! decoded" clause, leaving exactly one
-//! ANS distribution + one [`crate::ans::hybrid::HybridUintConfig`]
+//! ANS distribution + one `crate::ans::hybrid::HybridUintConfig`
 //! to drive [`HybridUintState::decode`] across `num_distributions`
 //! integer reads.
 

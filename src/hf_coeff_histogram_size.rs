@@ -24,7 +24,7 @@
 //! derivation shares the same `nb_block_ctx` factor.
 //!
 //! The primitive is sizing-only — it does NOT read any bits from a
-//! [`BitReader`], does NOT materialise the histogram block itself
+//! [`BitReader`](crate::bitreader::BitReader), does NOT materialise the histogram block itself
 //! (the [`crate::modular_fdis::EntropyStream::read`] call against
 //! `num_distributions()` clustered distributions remains a follow-up
 //! step), and does NOT compute per-context offsets beyond the

@@ -82,7 +82,7 @@
 //!
 //! ## Round-1 (2024-spec) status (this commit)
 //!
-//! `make_decoder` returns a live decoder ([`JxlDecoder`]) that handles
+//! `make_decoder` returns a live decoder (`JxlDecoder`) that handles
 //! the simplest end-to-end Modular bitstreams:
 //!
 //! * Raw codestream OR ISOBMFF wrapping.
@@ -198,7 +198,7 @@
 //!    were both tried and rejected — see [`ans::distribution`]
 //!    crate docs for the comparison. The synth_320 fixture is
 //!    still NOT decoded end-to-end: a separate post-LfGlobal blocker
-//!    appears (cjxl emits a 0-byte PassGroup[0][0] slot which
+//!    appears (cjxl emits a 0-byte `PassGroup[0][0]` slot which
 //!    contradicts the spec's "all groups carry data per pass"
 //!    rule); that is round-9+ work.
 //!
@@ -233,7 +233,7 @@
 //!    incorrectly counted it as separate TOC entries. With both off-
 //!    by-ones fixed, synth_320's TOC reads as 12 entries
 //!    `[33, 0, 0, 9, 20, 7, 20, 9, 24, 7, 23, 7]` (slot 2 is the 0-
-//!    byte HfGlobal, not PG[0][0]).
+//!    byte HfGlobal, not `PG[0][0]`).
 //!
 //! 2. **§F.3 first-paragraph zero-padding** — "When decoding a
 //!    section, no more bits are read from the codestream than 8 times
@@ -275,7 +275,7 @@
 //! Two themes:
 //!
 //! 1. **C.1 + C.3.3 `lz_dist_ctx` spec-conformance fix** —
-//!    [`modular_fdis::decode_uint_in`] and `decode_uint_in_with_dist`
+//!    `modular_fdis::decode_uint_in` and `decode_uint_in_with_dist`
 //!    previously passed the per-symbol leaf context for both the
 //!    literal token AND the LZ77 distance token, which contradicts
 //!    the spec's "the LZ77 distance token is read using
@@ -289,14 +289,14 @@
 //!    false` (synth_320 included).
 //!
 //! 2. **synth_320 edge-group drift bisect** — instrumented per-
-//!    decode tracing pinpoints the first mismatch at PG[0][0]
+//!    decode tracing pinpoints the first mismatch at `PG[0][0]`
 //!    decode #3087 (frame coords y=24, x=14). State 0x9CA780
 //!    alias-maps to symbol 30 (cluster 0's low-prob `D[30] = 1`
 //!    entry), forcing an ANS refill plus extra bits that
 //!    over-consume 21 bits beyond the 9-byte slot. Bisect ruled
-//!    out: per-PassGroup transform layout (PG[0][0] carries no
+//!    out: per-PassGroup transform layout (`PG[0][0]` carries no
 //!    transforms; only edge groups do); LZ77 path (off in the
-//!    symbol stream); per-channel WP state reset (PG[0][0] is the
+//!    symbol stream); per-channel WP state reset (`PG[0][0]` is the
 //!    first group); cluster_map / `dist_multiplier` derivation
 //!    (matches H.3). Round-11+ work will need a finer state-by-
 //!    state diff against djxl `--debug` (deferred to an Auditor
@@ -304,8 +304,8 @@
 //!    reference-decoder-trace doc.
 //!
 //! **Round-10 status** — synth_320 still decodes ~21k of 102400
-//! pixels matching the gradient (first 24 rows of PG[0][0] and
-//! PG[0][1] are pixel-correct; drift begins at y=24, x=14). All
+//! pixels matching the gradient (first 24 rows of `PG[0][0]` and
+//! `PG[0][1]` are pixel-correct; drift begins at y=24, x=14). All
 //! five small lossless fixtures still pixel-correct.
 //!
 //! ## Round-11 (2024-spec) additions
@@ -378,7 +378,7 @@
 //!    `ReadDctParams()`) returns `Error::Unsupported` until round 14+
 //!    wires the full table.
 //!
-//! 3. **VarDCT pipeline wiring** ([`decode_vardct_round13`]): the
+//! 3. **VarDCT pipeline wiring** (`decode_vardct_round13`): the
 //!    top-level `decode_one_frame` no longer rejects VarDCT
 //!    codestreams at the round-8 scaffold gate. Instead, for
 //!    `num_lf_groups == 1 && num_passes == 1`, it now drives:
@@ -456,10 +456,10 @@
 //! the convenience composite [`xyb::modular_xyb_to_linear_rgb`]
 //! (§L.2.2 preamble + inverse XYB in one call).
 //!
-//! Wired into [`decode_codestream`] modular output stage: when
+//! Wired into `decode_codestream` modular output stage: when
 //! `metadata.xyb_encoded == true` and `colour_encoding.colour_space`
 //! is `Rgb`, the per-channel pass-through is replaced with
-//! [`build_rgb_planes_from_xyb`]; symmetric branch for
+//! `build_rgb_planes_from_xyb`; symmetric branch for
 //! `frame_header.do_ycbcr == true`. Pre-round-26 pass-through path
 //! preserved for `xyb_encoded == false && do_ycbcr == false` modular
 //! frames so the five small lossless fixtures stay pixel-correct.

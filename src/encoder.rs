@@ -11,7 +11,7 @@
 //! * one `kModular` frame per picture (F.2): no upsampling, no crop,
 //!   `kReplace` blending, no restoration filter, `group_size_shift`
 //!   from the options; one global MA tree (H.4.2) learned from the
-//!   picture ([`crate::modular_enc`]: property splits, any of the
+//!   picture (`crate::modular_enc`: property splits, any of the
 //!   fourteen predictors per leaf, the leaf `multiplier` as the
 //!   quality quantiser — `1` = lossless) and the RCT (H.6.3) whose
 //!   output is cheapest in front of three colour channels;

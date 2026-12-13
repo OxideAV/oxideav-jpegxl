@@ -48,8 +48,8 @@ use crate::metadata_fdis::ImageMetadataFdis;
 /// Local alias matching the rest of the crate's error surface.
 type Result<T> = std::result::Result<T, Error>;
 
-/// Inverse DCT-II of size 8 along one axis. Output[k] = sum_n
-/// (input[n] * cos(pi*(2k+1)*n / 16)) for n=0..7, with the spec's
+/// Inverse DCT-II of size 8 along one axis. `Output[k]` = sum_n
+/// (`input[n]` * cos(pi*(2k+1)*n / 16)) for n=0..7, with the spec's
 /// scale factor (1/sqrt(2) for n=0, 1 otherwise) folded into a
 /// single normalisation by 0.5 (the inverse-transform amplitude).
 ///

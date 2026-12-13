@@ -592,7 +592,7 @@ pub fn diagnose_complex_prefix(
     trace
 }
 
-/// Traced variant of [`read_complex_prefix`] used by the round-5
+/// Traced variant of `read_complex_prefix` used by the round-5
 /// grey_8x8 bisect tests.
 pub fn read_complex_prefix_traced(
     br: &mut BitReader<'_>,

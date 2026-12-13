@@ -8,11 +8,11 @@
 //! §C.8.3 HF-coefficient streams) and whose §I.2.4 `RAW`-mode
 //! dequantization matrices store the JPEG quantization tables.
 //!
-//! [`decode_transcoded_coefficients`] is the coefficient-level decode
+//! [`decode_transcoded_coefficients`](crate::jpeg_reconstruct::decode_transcoded_coefficients) is the coefficient-level decode
 //! driver: it walks the frame sections exactly like the pixel decoder
 //! (LfGlobal → LfGroups → HfGlobal section → per-group §C.8.3 entropy
 //! decode) but stops at the quantized integers — no dequantization, no
-//! IDCT, no colour transform. [`reconstruct_jpeg`] then runs the Annex A
+//! IDCT, no colour transform. [`reconstruct_jpeg`](crate::jpeg_reconstruct::reconstruct_jpeg) then runs the Annex A
 //! procedure: the implicit SOI, one segment per element of the `jbrd`
 //! marker array (A.2 SOF, A.3 DHT, A.4 RSTn, A.5 EOI, A.6 SOS with the
 //! ISO/IEC 10918-1 entropy re-encode, A.7 DQT, A.8 DRI, A.9 APPn, A.10

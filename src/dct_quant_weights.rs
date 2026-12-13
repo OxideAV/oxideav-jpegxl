@@ -14,7 +14,7 @@
 //!
 //! ## Pure-math entry points (this round)
 //!
-//! * [`Mult`] / [`interpolate`] / [`compute_dct_weights`] — the
+//! * `Mult` / [`interpolate`] / [`compute_dct_weights`] — the
 //!   primitives. Each one-to-one with the Listing on page 58.
 //! * [`materialise_weights_for_dct_select`] — given the bundle of
 //!   parsed-or-defaulted parameters for one `DctSelect` slot,

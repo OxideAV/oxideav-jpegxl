@@ -11,7 +11,7 @@
 //! * `H.2` Image decoding — `ModularHeader` bundle (Table H.1) read by
 //!   [`crate::global_modular::GlobalModular::read`].
 //! * `H.3` Channel decoding — predictors per Table H.3, neighbours per
-//!   Table H.2; implemented in [`predict`] + [`decode_channels`].
+//!   Table H.2; implemented in `predict` + [`decode_channels`].
 //! * `H.4` Meta-adaptive context model — properties per Table H.4 +
 //!   tree traversal in [`evaluate_tree`] / [`get_properties`].
 //! * `H.4.2` MA tree decoding — implemented in [`MaTreeFdis::read`].
@@ -65,7 +65,7 @@ pub const MAX_DIM: u32 = 65536;
 /// auditor can flip the bias to 4 at runtime and report the resulting
 /// ANS-final-state delta on the d1 LfCoefficients sub-bitstream
 /// without a recompile. Default = 3 (spec-conformant). The toggle is
-/// read once per WP rounding step in [`predict`] and the predictor-6
+/// read once per WP rounding step in `predict` and the predictor-6
 /// branch of [`decode_channels_at_stream`].
 pub static WP_ROUND_BIAS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(3);
 
@@ -1231,13 +1231,13 @@ impl WpState {
 ///
 /// The production reading is fixture-pinned. Pre-round-278 the
 /// round-10 `synth_320` drift bisect validated it (substituting
-/// [`sub_err_fdis_literal`] moved `synth_320`'s first PG[0][0]
+/// [`sub_err_fdis_literal`] moved `synth_320`'s first `PG[0][0]`
 /// mismatch EARLIER, from the bisect-anchored `(y=24, x=14)` to
 /// `(y=11, x=104)`). From round 278 onward the pin is stronger:
 /// with the production reading both `synth_320` (102400 px) and
 /// `noise-64x64-lossless` (3 × 4096 px) decode pixel-exact, while
 /// substituting the literal reading breaks `noise-64x64-lossless`
-/// at plane[0] sample 68 (y=1, x=4). NOTE this is a different
+/// at `plane[0]` sample 68 (y=1, x=4). NOTE this is a different
 /// outcome from the `error2weight` operand-order question inside
 /// `wp_predict`, which round 278 resolved IN FAVOUR OF the
 /// FDIS-2021-literal parenthesisation — the two readings are
@@ -1302,7 +1302,7 @@ fn error2weight(err_sum: u32, maxweight: u32) -> u64 {
     4u64 + ((maxweight as u64 * ((1u64 << 24) / denom)) >> shift)
 }
 
-/// Round-278 public oracle wrapper for [`error2weight`], so an
+/// Round-278 public oracle wrapper for `error2weight`, so an
 /// integration test can pin the full-precision weights against the
 /// clean-room behavioural trace's 52 (err_sum, weight) cells (the
 /// Listing E.3 `>> (log_weight - 5)` step usually masks the operand-
@@ -1526,7 +1526,7 @@ fn wp_predict(
     (prediction, preds, max_error)
 }
 
-/// Round-191 public oracle wrapper for [`wp_predict`].
+/// Round-191 public oracle wrapper for `wp_predict`.
 ///
 /// Exposes the Annex E / §H.5.2 self-correcting predictor as a
 /// pure function over `(WpState, Neighbours, x, y, WpHeader)` so an
@@ -1647,7 +1647,7 @@ fn predict(
 /// of decreasing index.
 ///
 /// `stream_index` is 0 for the GlobalModular sub-bitstream (the only
-/// case round 1 covers). `max_error` is property[15] from the
+/// case round 1 covers). `max_error` is `property[15]` from the
 /// self-correcting predictor's last call (Listing H.5/E.4).
 pub fn get_properties(
     img: &ModularImage,
@@ -1849,7 +1849,7 @@ pub fn decode_channels(
 }
 
 /// Identical to [`decode_channels`] but takes the `stream_index` to be
-/// embedded in MA-tree property[1] (Table H.4). The 2024 spec defines
+/// embedded in MA-tree `property[1]` (Table H.4). The 2024 spec defines
 /// six stream-index families:
 ///
 /// * `0` — GlobalModular sub-bitstream.
@@ -1859,7 +1859,7 @@ pub fn decode_channels(
 /// * `1 + 3*num_lf_groups + parameters_index` — RAW dequant tables (kVarDCT only).
 /// * `1 + 3*num_lf_groups + 17 + num_groups * pass_idx + group_idx` — ModularGroup.
 ///
-/// Properties 0..=15 use property[1] = `stream_index`. The MA tree may
+/// Properties 0..=15 use `property[1]` = `stream_index`. The MA tree may
 /// branch on this property to pick a different leaf depending on which
 /// section the sub-bitstream belongs to.
 pub fn decode_channels_at_stream(

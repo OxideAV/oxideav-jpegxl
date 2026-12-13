@@ -61,9 +61,9 @@
 //!   already exist in [`crate::pass_group_hf`]; round 247 wires the
 //!   histogram-stream input they will eventually route through but
 //!   does **not** itself perform the per-block sweep).
-//! * No ANS state initialiser read inside [`Self::read`]; per the
+//! * No ANS state initialiser read inside [`HfCoefficientHistograms::read`]; per the
 //!   round-3 2024-spec correction, the caller invokes
-//!   [`Self::read_ans_state_init`] just before the first symbol
+//!   [`HfCoefficientHistograms::read_ans_state_init`] just before the first symbol
 //!   decode against the §C.7.2 stream.
 //!
 //! ## Bound: `usize` cap
