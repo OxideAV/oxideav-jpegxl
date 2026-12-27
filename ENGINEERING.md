@@ -540,9 +540,22 @@ What is implemented and tested today:
   (sRGB / BT.709 / gamma / linear; PQ/DCI/HLG rejected precisely)
   before 8-bit quantisation — the rounds-11–385 linear-bytes SPECGAP
   left every XYB fixture uniformly dark (MAD ≈ 70/255).
-- **FrameHeader `save_before_ct` presence** shares
-  `save_as_reference`'s `!is_last` gate (fixture-measured against the
-  2021 FDIS text; unblocked `vardct-256x256-d3`).
+- **FrameHeader `save_before_ct` presence** follows Table F.2 of the
+  2024 edition: a kReferenceOnly frame, or `resets_canvas and
+  can_reference` (a whole-image `kReplace` frame that is not the last
+  one and has a zero duration or names a reference slot); absent, it
+  is `!normal_frame`. A frame that blends or is cropped inside the
+  image never carries the bit. Earlier rounds read it for every frame
+  that can be referenced; on the committed streams the two readings
+  parse alike, because the fields after the bit are all zero bits and
+  one bit more or less only shows when it moves the header across a
+  byte boundary. The layered files of `tests/layers.rs` do cross it:
+  the host's image tool, run as a black box, refuses them with the
+  extra bit and shows the right composite without it.
+- **Reference recording** follows `can_reference`: a zero-duration
+  frame that is not the last one is recorded in `Reference[0]` when it
+  names no slot (the canvas the default `source = 0` of the layers
+  after it reads), in grey images as in colour ones.
 - **§C.2 frame composition** (`frame_compose`): Reference[1..=3]
   recording, `Reference[source]` lookup (zeros when unstored),
   crop-rect blending (kReplace / kAdd / kMul; alpha modes +

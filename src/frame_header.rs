@@ -721,56 +721,35 @@ impl FrameHeader {
             save_as_reference = br.read_bits(2)?;
         }
 
-        // Default for save_before_ct: the FDIS rule
-        // d_sbct = !(full_frame && (frame_type ∈ {kRegular, kSkipProgressive})
-        //            && blending_info.mode == kReplace
-        //            && (duration == 0 || save_as_reference != 0)
-        //            && !is_last).
-        let d_sbct = !(full_frame
-            && (frame_type == FrameType::Regular || frame_type == FrameType::SkipProgressive)
-            && blending_info.mode == BlendMode::Replace
-            && (duration == 0 || save_as_reference != 0)
-            && !is_last);
-        // Presence condition (round 389, empirical): `save_before_ct`
-        // shares `save_as_reference`'s `frame_type != kLFFrame &&
-        // !is_last` condition, NOT the bare `frame_type != kLFFrame`
-        // the 2021 FDIS Table C.2 prints. Measured on the staged
-        // fixtures (all cjxl v0.12 / 2024-IS streams):
+        // save_before_ct (Table F.2 of the 2024 edition): present for a
+        // kReferenceOnly frame, or when `resets_canvas and
+        // can_reference` — `resets_canvas = full_frame and
+        // blending_info.mode == kReplace`, `can_reference = !is_last
+        // and (duration == 0 or save_as_reference != 0) and frame_type
+        // != kLFFrame`; absent, it is `!normal_frame`. So a frame that
+        // blends, or that does not cover the image, never carries the
+        // bit and is recorded after the colour transform.
         //
-        // * `vardct-256x256-d3` (is_last = 1): reading the extra bit
-        //   shifts `name_len` onto a `BitsOffset(5, 16)` selector →
-        //   16 bytes of garbage "name"; skipping it reproduces the
-        //   black-box trace's FrameHeader/TOC bit counts (25 / 23) and
-        //   the TOC size 1476 exactly.
-        // * `vardct-256x256-d1` (is_last = 1): with the extra bit the
-        //   RestorationFilter parses as all_default (epf_iters = 2);
-        //   without it, gab = 1 / epf_iters = 1 — confirmed against
-        //   the reference decode (the residual MAD halves).
-        // * `animation-3frame`: the two is_last = 0 frames carry 3
-        //   more header bits than the is_last = 1 frame (= 2-bit
-        //   `save_as_reference` + 1-bit `save_before_ct`), matching
-        //   this shared condition.
-        //
-        // The in-repo 2024 IS PDF is an image-only scan, so the
-        // changed table row cannot be cross-quoted textually; the
-        // reading above is fixture-measured.
-        // Table F.2: the field is present for a kReferenceOnly frame or
-        // for a frame that can be referenced — `can_reference =
-        // !is_last && (duration == 0 || save_as_reference != 0)`, never
-        // an LF frame. Pinned on the committed streams (round 477): a
-        // zero-duration layer carries the bit whatever its blend mode,
-        // a presented animation frame carries it only when it is saved
-        // as a reference; a presented frame with save_as_reference = 0
-        // has none (the earlier `!is_last` reading mis-aligned every
-        // header after it on such streams).
+        // Earlier rounds read the bit for every frame that can be
+        // referenced. On the committed streams the two readings parse
+        // alike: the fields after the bit (an empty name, a default
+        // restoration filter, no extensions) are all zero bits, so one
+        // bit more or less only shows when it moves the header across
+        // a byte boundary. Layered files written by this crate do
+        // cross it; a black-box reader (the host's image tool) refuses
+        // such a file written with the extra bit and shows the right
+        // composite without it, on every one of 24 files
+        // (`tests/layers.rs`).
         let can_reference = !is_last
             && (duration == 0 || save_as_reference != 0)
             && frame_type != FrameType::LfFrame;
-        let save_before_ct = if frame_type == FrameType::ReferenceOnly || can_reference {
-            br.read_bool()?
-        } else {
-            d_sbct
-        };
+        let resets_canvas = full_frame && blending_info.mode == BlendMode::Replace;
+        let save_before_ct =
+            if frame_type == FrameType::ReferenceOnly || (resets_canvas && can_reference) {
+                br.read_bool()?
+            } else {
+                !normal_frame
+            };
 
         let name_len = br.read_u32([
             U32Dist::Val(0),
