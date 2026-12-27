@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.17](https://github.com/OxideAV/oxideav-jpegxl/compare/v0.0.16...v0.0.17) - 2026-12-27
+
+### Other
+
+- save_before_ct default of a last frame, loop_count in the schema
+- README, CHANGELOG: layers, loop count, background
+- animation frames as sub-rectangles with offset, blending, disposal
+- save_before_ct only where Table F.2 has it
+
 ### Added
 
 - Layers: an animation frame can be read and written as a
