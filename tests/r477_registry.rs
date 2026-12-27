@@ -114,7 +114,8 @@ fn encoder_is_registered_with_declared_layouts_and_quality_schema() {
             "group_size_shift",
             "distance",
             "modular",
-            "effort"
+            "effort",
+            "loop_count"
         ]
     );
     assert!(ctx.containers.muxer_names().any(|n| n == CONTAINER_NAME));

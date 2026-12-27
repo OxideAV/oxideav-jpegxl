@@ -958,9 +958,8 @@ mod tests {
         // is_last = bool = 1 → true.
         // is_last=true and frame_type != LfFrame, but !is_last is false →
         //   save_as_reference NOT read (gated on `!is_last`).
-        // save_before_ct NOT read either (round 389: it shares the
-        //   `!is_last` gate — fixture-measured, see the reader) →
-        //   defaults to d_sbct = !(… && !is_last) = true.
+        // save_before_ct NOT read either (an is_last frame cannot be
+        //   referenced, see the reader) → `!normal_frame` = false.
         // name_len: sel=0 → 0.
         // restoration_filter: gab = bool = 1 (default), gab_custom = bool = 0,
         //   epf_iters = u(2) = 0; encoding==Modular but epf_iters==0 so no
@@ -1001,8 +1000,8 @@ mod tests {
         assert_eq!(fh.passes.num_passes, 1);
         assert!(!fh.have_crop);
         assert!(fh.is_last);
-        // Not on the wire for an is_last frame; default d_sbct = true.
-        assert!(fh.save_before_ct);
+        // Not on the wire for an is_last frame; `!normal_frame`.
+        assert!(!fh.save_before_ct);
         assert!(fh.name.is_empty());
         assert!(fh.restoration_filter.gab);
         assert_eq!(fh.restoration_filter.epf_iters, 0);
