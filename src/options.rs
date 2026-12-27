@@ -34,6 +34,16 @@ pub struct DecodeOptions {
     /// frame-rectangle geometry, un-blended, including zero-duration
     /// layers. Default `true`.
     pub coalesce: bool,
+    /// Whether [`decode_all`](crate::decode_all) hands out the
+    /// animation as layers: one frame per presented frame, each with a
+    /// [`LayerRecord`](crate::layer::LayerRecord) in
+    /// [`Frame::layer`](crate::Frame::layer) — the file's own
+    /// sub-rectangle with its offset, blending and disposal where the
+    /// record model can draw it, the changed rectangle of the composed
+    /// picture otherwise (see [`crate::layer`]). Playing the layers
+    /// shows the pictures the default mode returns. Takes precedence
+    /// over `coalesce`. Default `false`.
+    pub layers: bool,
     /// Worker budget for the decoder (default `1`: serial). Advisory —
     /// the decoded pixels never depend on it.
     pub threads: usize,
@@ -87,6 +97,12 @@ impl DecodeOptions {
         self
     }
 
+    /// Builder: set `layers`.
+    pub fn with_layers(mut self, layers: bool) -> Self {
+        self.layers = layers;
+        self
+    }
+
     /// Builder: set `threads` (`0` is treated as `1`).
     pub fn with_threads(mut self, threads: usize) -> Self {
         self.threads = threads.max(1);
@@ -112,6 +128,7 @@ impl Default for DecodeOptions {
             max_bytes: Some(Self::DEFAULT_MAX_BYTES),
             strict: false,
             coalesce: true,
+            layers: false,
             threads: 1,
         }
     }

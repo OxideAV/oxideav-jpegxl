@@ -641,6 +641,7 @@ mod vardct_enc;
 mod api;
 pub mod error;
 pub mod image;
+pub mod layer;
 pub mod options;
 #[cfg(feature = "registry")]
 pub mod registry;
@@ -806,6 +807,11 @@ pub(crate) enum SequenceMode {
     /// excluded) as decoded: frame-rectangle geometry, no composition,
     /// no orientation; `x0` / `y0` give the sample-grid offset.
     Layers,
+    /// One layer per presented frame, each with the record fields of
+    /// [`layer::LayerRecord`]: the frame's own samples at its own
+    /// rectangle where the record model can draw them, the changed
+    /// rectangle of the composed picture otherwise (see [`layer`]).
+    PresentedLayers,
 }
 
 /// One frame out of [`decode_sequence`] with its framing.
@@ -822,6 +828,9 @@ pub(crate) struct SequenceFrame {
     pub y0: i32,
     /// Whether the frame is presented (`duration > 0 || is_last`).
     pub presented: bool,
+    /// Blending and disposal of the layer
+    /// ([`SequenceMode::PresentedLayers`] only).
+    pub layer: Option<(layer::LayerBlend, layer::LayerDispose)>,
 }
 
 /// The frame-array walk result.
@@ -980,16 +989,24 @@ pub(crate) fn decode_sequence(
     // §C.2 composition state: the Reference[…] slots + image-sized
     // canvas the per-frame BlendingInfo composes against (coalesced
     // mode only).
-    let mut compose_state =
-        if matches!(mode, SequenceMode::Coalesced | SequenceMode::FirstPresented) {
-            Some(frame_compose::ComposeState::new_with_store(
-                size.width as usize,
-                size.height as usize,
-                store,
-            )?)
-        } else {
-            None
-        };
+    let mut compose_state = if matches!(
+        mode,
+        SequenceMode::Coalesced | SequenceMode::FirstPresented | SequenceMode::PresentedLayers
+    ) {
+        Some(frame_compose::ComposeState::new_with_store(
+            size.width as usize,
+            size.height as usize,
+            store,
+        )?)
+    } else {
+        None
+    };
+    // Layer mode: which canvas every Reference[] slot holds, the
+    // picture shown last and where its layer sits in `frames`.
+    let mut layers = (mode == SequenceMode::PresentedLayers)
+        .then(|| layer::LayerTracker::new(size.width, size.height));
+    let mut shown_canvas: Option<RawFrame> = None;
+    let mut shown_at: Option<usize> = None;
     // §C.2 / §K.2 pre-CT `Reference[…]` slots — recorded by frames with
     // `save_as_reference != 0 && save_before_ct` (kReferenceOnly patch
     // sources foremost), consumed by the §K.2 patch renderer.
@@ -1065,6 +1082,7 @@ pub(crate) fn decode_sequence(
                     x0: 0,
                     y0: 0,
                     presented,
+                    layer: None,
                 });
                 return Ok(Sequence { frames });
             }
@@ -1077,7 +1095,99 @@ pub(crate) fn decode_sequence(
                     x0: decoded.compose.x0,
                     y0: decoded.compose.y0,
                     presented,
+                    layer: None,
                 });
+            }
+            SequenceMode::PresentedLayers => {
+                let state = compose_state
+                    .as_mut()
+                    .expect("layer mode always carries a compose state");
+                let tracker = layers.as_mut().expect("layer mode carries a tracker");
+                let (meta, fw, fh) = compose_meta_of(&decoded, bytes);
+                let (cw, ch) = (size.width as usize, size.height as usize);
+                let composed = compose_decoded(state, &decoded, &meta, fw, fh)?;
+                let replaces = meta.mode == frame_header::BlendMode::Replace
+                    && (meta.alpha_plane.is_none()
+                        || meta.alpha_mode == frame_header::BlendMode::Replace);
+                let facts = layer::LayerFacts {
+                    source: meta.source as usize,
+                    resets_canvas: meta.resets_canvas(fw, fh, cw, ch),
+                    can_reference: meta.can_reference(),
+                    save_slot: meta.save_as_reference as usize,
+                    saved_before_ct: meta.save_before_ct,
+                    rect: layer::clip_rect(
+                        meta.x0,
+                        meta.y0,
+                        fw as u32,
+                        fh as u32,
+                        size.width,
+                        size.height,
+                    ),
+                    presented,
+                    blend: layer_blend_of(&meta, metadata, &decoded.frame)
+                        .filter(|_| metadata.orientation <= 1),
+                    clears: !presented
+                        && replaces
+                        && decoded
+                            .frame
+                            .planes
+                            .iter()
+                            .all(|p| p.data.iter().all(|&b| b == 0)),
+                };
+                let (verdict, dispose) = tracker.step(&facts);
+                if let (Some(at), Some(d)) = (shown_at, dispose) {
+                    frames[at].layer = frames[at].layer.map(|(b, _)| (b, d));
+                }
+                let out = match verdict {
+                    layer::LayerVerdict::Hidden => None,
+                    layer::LayerVerdict::Own(blend) => {
+                        let mut own = decoded.frame;
+                        own.pts = composed.pts;
+                        Some((own, decoded.bytes_per_sample, meta.x0, meta.y0, blend))
+                    }
+                    layer::LayerVerdict::Composite if metadata.orientation > 1 => {
+                        // The whole picture, oriented: a rectangle of
+                        // the sample grid has no place on the oriented
+                        // canvas the stream declares.
+                        tracker.composite_rect((0, 0, size.width, size.height));
+                        Some((
+                            orientation::apply_orientation(
+                                composed.clone(),
+                                metadata.orientation,
+                                bytes,
+                            )?,
+                            bytes,
+                            0,
+                            0,
+                            layer::LayerBlend::Source,
+                        ))
+                    }
+                    layer::LayerVerdict::Composite => {
+                        let rect = changed_rect(shown_canvas.as_ref(), &composed, cw, ch, bytes);
+                        tracker.composite_rect(rect);
+                        Some((
+                            crop_planes(&composed, rect, bytes),
+                            bytes,
+                            rect.0 as i32,
+                            rect.1 as i32,
+                            layer::LayerBlend::Source,
+                        ))
+                    }
+                };
+                if let Some((frame, bytes_per_sample, x0, y0, blend)) = out {
+                    shown_at = Some(frames.len());
+                    shown_canvas = Some(composed);
+                    frames.push(SequenceFrame {
+                        frame,
+                        bytes_per_sample,
+                        duration,
+                        index: this_index,
+                        x0,
+                        y0,
+                        presented: true,
+                        layer: Some((blend, layer::LayerDispose::None)),
+                    });
+                }
             }
             SequenceMode::Coalesced | SequenceMode::FirstPresented => {
                 let state = compose_state
@@ -1088,37 +1198,17 @@ pub(crate) fn decode_sequence(
                 // frame's rect; full-frame kReplace passes through;
                 // kBlend / kAlphaWeightedAdd consume the frame's alpha
                 // plane) and record Reference[save_as_reference] when
-                // requested. Frames with fewer than 3 planes (grey
-                // Modular images) bypass composition — the raw frame is
-                // what rounds ≤ 388 emitted.
-                let composed = if decoded.frame.planes.len() >= 3 {
-                    let mut meta = decoded.compose;
-                    // The header may declare an alpha extra channel the
-                    // decoded frame doesn't carry as a plane (e.g. a
-                    // plane count trimmed by the colour transform) —
-                    // clear the dangling index so alpha-less modes
-                    // still compose.
-                    if let Some(a) = meta.alpha_plane
-                        && a >= decoded.frame.planes.len()
-                    {
-                        meta.alpha_plane = None;
-                    }
-                    // Prefer the unclamped float planes when the decode
-                    // path preserved them (Modular pass-through):
-                    // out-of-range samples are meaningful blend inputs.
-                    match &decoded.raw_f32 {
-                        Some(raw) if raw.len() == decoded.frame.planes.len() => {
-                            let fw = decoded.frame.planes[0].stride / bytes;
-                            let fh =
-                                decoded.frame.planes[0].data.len() / decoded.frame.planes[0].stride;
-                            let mut out = state.compose_planes(raw, fw, fh, &meta)?;
-                            out.pts = decoded.frame.pts;
-                            out
-                        }
-                        _ => state.compose(&decoded.frame, &meta)?,
-                    }
-                } else {
+                // requested. A frame with fewer than 3 planes (a grey
+                // Modular image) that replaces the whole canvas and is
+                // not recorded is the picture as it is.
+                let (meta, fw, fh) = compose_meta_of(&decoded, bytes);
+                let plain = decoded.frame.planes.len() < 3
+                    && meta.resets_canvas(fw, fh, size.width as usize, size.height as usize)
+                    && !meta.can_reference();
+                let composed = if plain {
                     decoded.frame
+                } else {
+                    compose_decoded(state, &decoded, &meta, fw, fh)?
                 };
                 // Presentation rule (§C.2): a zero-duration non-last
                 // frame is composed but not presented. Presented frames
@@ -1138,6 +1228,7 @@ pub(crate) fn decode_sequence(
                         x0: 0,
                         y0: 0,
                         presented: true,
+                        layer: None,
                     });
                     if mode == SequenceMode::FirstPresented {
                         return Ok(Sequence { frames });
@@ -1160,6 +1251,179 @@ pub(crate) fn decode_sequence(
                 "jxl decoder: frame array exceeds codestream-length bound".into(),
             ));
         }
+    }
+}
+
+/// The §C.2 composition fields of a decoded frame as the composer
+/// takes them, and the frame's own width and height in samples. The
+/// alpha plane index counts the frame's real colour planes (one for a
+/// grey Modular frame), and is dropped when the frame does not carry
+/// that plane.
+fn compose_meta_of(
+    decoded: &DecodedFrame,
+    bytes: usize,
+) -> (frame_compose::FrameComposeMeta, usize, usize) {
+    let planes = &decoded.frame.planes;
+    let mut meta = decoded.compose;
+    let n_colour = if planes.len() >= 3 { 3 } else { 1 };
+    meta.alpha_plane = meta
+        .alpha_plane
+        .map(|a| a - 3 + n_colour)
+        .filter(|&a| a < planes.len());
+    let stride = planes.first().map_or(0, |p| p.stride);
+    let fw = stride / bytes.max(1);
+    let fh = planes
+        .first()
+        .and_then(|p| p.data.len().checked_div(stride))
+        .unwrap_or(0);
+    (meta, fw, fh)
+}
+
+/// Blend one decoded frame onto the canvas (see
+/// [`frame_compose::ComposeState`]).
+fn compose_decoded(
+    state: &mut frame_compose::ComposeState,
+    decoded: &DecodedFrame,
+    meta: &frame_compose::FrameComposeMeta,
+    fw: usize,
+    fh: usize,
+) -> Result<RawFrame> {
+    let planes = &decoded.frame.planes;
+    if planes.is_empty() {
+        return Err(Error::InvalidData(
+            "jxl decoder: frame decoded to no plane".into(),
+        ));
+    }
+    state.set_colour_planes(if planes.len() >= 3 { 3 } else { 1 })?;
+    // Prefer the unclamped float planes when the decode path preserved
+    // them (Modular pass-through): out-of-range samples are meaningful
+    // blend inputs.
+    match &decoded.raw_f32 {
+        Some(raw) if raw.len() == planes.len() => {
+            let mut out = state.compose_planes(raw, fw, fh, meta)?;
+            out.pts = decoded.frame.pts;
+            Ok(out)
+        }
+        _ => state.compose(&decoded.frame, meta),
+    }
+}
+
+/// The record blending that draws a frame's own samples the way the
+/// file blends them: `kReplace` on colour and alpha is a replacement,
+/// straight-alpha `kBlend` on both is an overlay; anything else has no
+/// record form. The alpha in question is the one the packed output
+/// carries — the first alpha extra channel.
+fn layer_blend_of(
+    meta: &frame_compose::FrameComposeMeta,
+    metadata: &ImageMetadataFdis,
+    frame: &RawFrame,
+) -> Option<layer::LayerBlend> {
+    use frame_header::BlendMode;
+    let n_colour = if frame.planes.len() >= 3 { 3 } else { 1 };
+    let out_alpha = metadata
+        .extra_channel_info
+        .iter()
+        .position(|ec| ec.kind == crate::metadata_fdis::ExtraChannelType::Alpha)
+        .map(|k| n_colour + k)
+        .filter(|&a| a < frame.planes.len());
+    match (meta.mode, out_alpha) {
+        (BlendMode::Replace, None) => Some(layer::LayerBlend::Source),
+        (BlendMode::Replace, Some(_))
+            if meta.alpha_plane == out_alpha && meta.alpha_mode == BlendMode::Replace =>
+        {
+            Some(layer::LayerBlend::Source)
+        }
+        (BlendMode::Blend, Some(_))
+            if meta.alpha_plane == out_alpha
+                && meta.alpha_mode == BlendMode::Blend
+                && !meta.alpha_associated =>
+        {
+            Some(layer::LayerBlend::Over)
+        }
+        _ => None,
+    }
+}
+
+/// The smallest rectangle outside which `now` equals `before` (an
+/// empty canvas when `None`), every plane compared; one sample at the
+/// origin when nothing differs.
+fn changed_rect(
+    before: Option<&RawFrame>,
+    now: &RawFrame,
+    width: usize,
+    height: usize,
+    bytes: usize,
+) -> layer::CanvasRect {
+    let before = before.filter(|b| {
+        b.planes.len() == now.planes.len()
+            && b.planes
+                .iter()
+                .zip(&now.planes)
+                .all(|(a, n)| a.stride == n.stride && a.data.len() == n.data.len())
+    });
+    let (mut x0, mut y0, mut x1, mut y1) = (width, height, 0usize, 0usize);
+    for (c, plane) in now.planes.iter().enumerate() {
+        let row_bytes = width * bytes;
+        if plane.stride < row_bytes {
+            continue;
+        }
+        for y in 0..height.min(plane.data.len() / plane.stride.max(1)) {
+            let row = &plane.data[y * plane.stride..y * plane.stride + row_bytes];
+            let (first, last) = match before {
+                Some(b) => {
+                    let old = &b.planes[c].data[y * plane.stride..y * plane.stride + row_bytes];
+                    if row == old {
+                        continue;
+                    }
+                    (
+                        row.iter().zip(old).position(|(a, b)| a != b),
+                        row.iter().zip(old).rposition(|(a, b)| a != b),
+                    )
+                }
+                None => (
+                    row.iter().position(|&v| v != 0),
+                    row.iter().rposition(|&v| v != 0),
+                ),
+            };
+            if let (Some(first), Some(last)) = (first, last) {
+                x0 = x0.min(first / bytes);
+                x1 = x1.max(last / bytes + 1);
+                y0 = y0.min(y);
+                y1 = y1.max(y + 1);
+            }
+        }
+    }
+    if x1 <= x0 || y1 <= y0 {
+        return (0, 0, 1, 1);
+    }
+    (x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32)
+}
+
+/// The planes of `frame` cut to `rect`.
+fn crop_planes(frame: &RawFrame, rect: layer::CanvasRect, bytes: usize) -> RawFrame {
+    let (x, y, w, h) = (
+        rect.0 as usize,
+        rect.1 as usize,
+        rect.2 as usize,
+        rect.3 as usize,
+    );
+    RawFrame {
+        pts: frame.pts,
+        planes: frame
+            .planes
+            .iter()
+            .map(|p| {
+                let mut data = Vec::with_capacity(w * h * bytes);
+                for row in y..y + h {
+                    let at = row * p.stride + x * bytes;
+                    data.extend_from_slice(&p.data[at..at + w * bytes]);
+                }
+                image::Plane {
+                    stride: w * bytes,
+                    data,
+                }
+            })
+            .collect(),
     }
 }
 

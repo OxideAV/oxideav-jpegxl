@@ -816,10 +816,113 @@ pub struct FrameShape {
     pub reference: Option<(u32, u32)>,
     /// The frame carries a patch dictionary (`kPatches`).
     pub patches: bool,
+    /// The frame is a layer of the canvas (crop, blending, reference
+    /// slots); `None` writes the whole canvas with `kReplace`, not
+    /// saved.
+    pub placement: Option<FramePlacement>,
 }
 
 /// The `Reference[]` slot the encoder's patch sources are saved in.
 pub const PATCH_REFERENCE_SLOT: u32 = 1;
+
+/// The `Reference[]` slot a layered animation keeps its canvas in: a
+/// layer blends over it and, unless it is disposed, is saved back.
+pub const CANVAS_REFERENCE_SLOT: u32 = 1;
+
+/// Frame names the registry encoder gives a layer's still so the
+/// `jpegxl` muxer finds the disposal the frame header of a lone frame
+/// has no field for; the muxer turns them into reference-slot fields
+/// and drops the names.
+pub const DISPOSE_NAMES: [(crate::layer::LayerDispose, &str); 3] = [
+    (crate::layer::LayerDispose::None, "dispose-none"),
+    (crate::layer::LayerDispose::Background, "dispose-background"),
+    (crate::layer::LayerDispose::Previous, "dispose-previous"),
+];
+
+/// Where a frame sits on the image canvas and how it is combined with
+/// it (Table F.2 `have_crop` … `save_as_reference`, Table F.7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FramePlacement {
+    /// The image size.
+    pub canvas_width: u32,
+    pub canvas_height: u32,
+    /// The frame's rectangle; the frame is coded at `width × height`.
+    pub x0: i32,
+    pub y0: i32,
+    pub width: u32,
+    pub height: u32,
+    /// `kBlend` on the colour channels and on alpha (which the image
+    /// must have) instead of `kReplace`.
+    pub blend: bool,
+    /// `Reference[]` slot blended over.
+    pub source: u32,
+    /// `Reference[]` slot the result is saved in (`0`: not saved,
+    /// unless its duration is zero).
+    pub save_as_reference: u32,
+    /// The frame's name (at most 1071 bytes).
+    pub name: &'static str,
+}
+
+impl FramePlacement {
+    /// The frame is exactly the canvas: no crop is written.
+    fn is_canvas(&self) -> bool {
+        self.x0 == 0
+            && self.y0 == 0
+            && self.width == self.canvas_width
+            && self.height == self.canvas_height
+    }
+
+    /// Table F.2 `full_frame`: the rectangle covers the image.
+    fn covers_canvas(&self) -> bool {
+        self.x0 <= 0
+            && self.y0 <= 0
+            && i64::from(self.x0) + i64::from(self.width) >= i64::from(self.canvas_width)
+            && i64::from(self.y0) + i64::from(self.height) >= i64::from(self.canvas_height)
+    }
+
+    fn check(&self, num_extra: u32) -> Result<()> {
+        // Crop sizes are `U32(.., 18688 + u(30))`; offsets go through
+        // PackSigned into the same field.
+        const MAX_SIDE: u32 = 18688 + ((1 << 30) - 1);
+        const MAX_OFFSET: i32 = (MAX_SIDE / 2) as i32;
+        if self.width == 0 || self.height == 0 {
+            return Err(Error::invalid("JXL encoder: zero layer dimension"));
+        }
+        if self.width > MAX_SIDE
+            || self.height > MAX_SIDE
+            || self.x0.unsigned_abs() > MAX_OFFSET as u32
+            || self.y0.unsigned_abs() > MAX_OFFSET as u32
+        {
+            return Err(Error::unsupported(format!(
+                "JXL encoder: layer {}x{}{:+}{:+} is outside the frame-crop range",
+                self.width, self.height, self.x0, self.y0
+            )));
+        }
+        if self.blend && num_extra == 0 {
+            return Err(Error::invalid("JXL encoder: kBlend needs an alpha channel"));
+        }
+        if self.source > 3 || self.save_as_reference > 3 || self.name.len() > 1071 {
+            return Err(Error::invalid("JXL encoder: layer field out of range"));
+        }
+        Ok(())
+    }
+}
+
+/// One `BlendingInfo` (Table F.7): `kReplace` or `kBlend` over alpha
+/// channel 0 without clamping, then the source slot unless the frame
+/// resets the canvas.
+fn write_blending_info(w: &mut BitWriter, blend: bool, resets_canvas: bool, source: u32) {
+    if blend {
+        w.write_bits(2, 2); // mode kBlend
+        w.write_bits(2, 0); // alpha_channel 0
+        w.write_bool(false); // clamp
+    } else {
+        w.write_bits(2, 0); // mode kReplace
+    }
+    if !resets_canvas {
+        w.write_bits(2, source);
+    }
+}
 
 /// `U32(u(8), 256 + u(11), 2304 + u(14), 18688 + u(30))` — frame
 /// crop fields.
@@ -875,10 +978,33 @@ pub fn write_frame_header_and_toc(
         return write_frame_header_tail(w, shape, toc);
     }
     w.write_bits(2, 0); // passes.num_passes = 1
-    w.write_bool(false); // have_crop
-    w.write_bits(2, 0); // blending_info.mode kReplace
-    for _ in 0..shape.num_extra {
-        w.write_bits(2, 0); // ec_blending_info kReplace
+    let mut save_as_reference = 0;
+    let mut resets_canvas = true;
+    match shape.placement {
+        None => {
+            w.write_bool(false); // have_crop
+            w.write_bits(2, 0); // blending_info.mode kReplace
+            for _ in 0..shape.num_extra {
+                w.write_bits(2, 0); // ec_blending_info kReplace
+            }
+        }
+        Some(p) => {
+            p.check(shape.num_extra)?;
+            let crop = !p.is_canvas();
+            w.write_bool(crop);
+            if crop {
+                w.write_u32(CROP_DIST, crate::bitwriter::pack_signed(p.x0))?;
+                w.write_u32(CROP_DIST, crate::bitwriter::pack_signed(p.y0))?;
+                w.write_u32(CROP_DIST, p.width)?;
+                w.write_u32(CROP_DIST, p.height)?;
+            }
+            resets_canvas = p.covers_canvas() && !p.blend;
+            write_blending_info(w, p.blend, resets_canvas, p.source);
+            for _ in 0..shape.num_extra {
+                write_blending_info(w, p.blend, resets_canvas, p.source);
+            }
+            save_as_reference = p.save_as_reference;
+        }
     }
     if shape.have_animation {
         w.write_u32(
@@ -893,11 +1019,12 @@ pub fn write_frame_header_and_toc(
     }
     w.write_bool(shape.is_last);
     if !shape.is_last {
-        w.write_bits(2, 0); // save_as_reference
-        // save_before_ct is present only for a frame that can be
-        // referenced (`resets_canvas && can_reference`, Table F.2):
-        // with save_as_reference = 0 that is a zero-duration frame.
-        if !shape.have_animation || shape.duration == 0 {
+        w.write_bits(2, save_as_reference);
+        // save_before_ct is present only for a frame that resets the
+        // canvas and can be referenced (Table F.2): a whole-canvas
+        // kReplace frame that names a slot or has a zero duration.
+        let can_reference = !shape.have_animation || shape.duration == 0 || save_as_reference != 0;
+        if resets_canvas && can_reference {
             w.write_bool(false); // save_before_ct
         }
     }
@@ -907,7 +1034,22 @@ pub fn write_frame_header_and_toc(
 /// The end of a `FrameHeader` (name, restoration filter, extensions)
 /// and the TOC.
 fn write_frame_header_tail(w: &mut BitWriter, shape: &FrameShape, toc: &[u32]) -> Result<()> {
-    w.write_bits(2, 0); // name_len = 0
+    let name = shape
+        .placement
+        .filter(|_| shape.reference.is_none())
+        .map_or("", |p| p.name);
+    w.write_u32(
+        [
+            U32Dist::Val(0),
+            U32Dist::Bits(4),
+            U32Dist::BitsOffset(5, 16),
+            U32Dist::BitsOffset(10, 48),
+        ],
+        name.len() as u32,
+    )?;
+    for &b in name.as_bytes() {
+        w.write_bits(8, u32::from(b));
+    }
     // RestorationFilter (Table J.1): the filters a VarDCT frame asks
     // for with their default parameters, none on a Modular frame.
     let (gab, epf_iters) = shape.vardct.map_or((false, 0), |v| (v.gab, v.epf_iters));
@@ -1032,6 +1174,7 @@ enum FrameRole<'a> {
         duration: u32,
         is_last: bool,
         patches: Option<&'a [(u32, u32)]>,
+        placement: Option<FramePlacement>,
     },
     /// A `kReferenceOnly` frame: the source of a later frame's
     /// patches, never shown. With `xyb_weights` its channels are XYB
@@ -1057,17 +1200,38 @@ fn write_patch_dictionary(w: &mut BitWriter, symbols: &[(u32, u32)]) -> Result<(
 fn write_frame(
     w: &mut BitWriter,
     spec: &EncodeSpec,
-    pixels: Pixels<'_>,
-    duration: u32,
+    frame: FrameSource<'_>,
     is_last: bool,
 ) -> Result<()> {
+    let FrameSource {
+        pixels,
+        duration,
+        placement,
+    } = frame;
+    // A layer is coded at its own size; the image headers keep the
+    // canvas. Patches would put a second frame in front of it and
+    // take the canvas's reference slot.
+    let layer_spec;
+    let spec = match placement {
+        Some(p) => {
+            layer_spec = EncodeSpec {
+                width: p.width,
+                height: p.height,
+                patches: false,
+                ..spec.clone()
+            };
+            &layer_spec
+        }
+        None => spec,
+    };
     if let Some(distance) = spec.vardct_distance {
-        return write_vardct_frame(w, spec, &pixels, duration, is_last, distance);
+        return write_vardct_frame(w, spec, &pixels, duration, is_last, distance, placement);
     }
     let role = FrameRole::Regular {
         duration,
         is_last,
         patches: None,
+        placement,
     };
     let lossless = quantizer_for_quality(spec.quality, spec.bits) == 1;
     let plan = if spec.patches && spec.animation.is_none() && lossless {
@@ -1149,6 +1313,7 @@ fn patched_modular_frames(
             duration,
             is_last,
             patches: Some(&symbols),
+            placement: None,
         },
     )?);
     Ok(out)
@@ -1215,13 +1380,14 @@ fn modular_frame(spec: &EncodeSpec, pixels: &Pixels<'_>, role: FrameRole<'_>) ->
         }
         toc.push(s.len() as u32);
     }
-    let (duration, is_last, patches) = match role {
+    let (duration, is_last, patches, placement) = match role {
         FrameRole::Regular {
             duration,
             is_last,
             patches,
-        } => (duration, is_last, patches.is_some()),
-        FrameRole::Reference { .. } => (0, false, false),
+            placement,
+        } => (duration, is_last, patches.is_some(), placement),
+        FrameRole::Reference { .. } => (0, false, false, None),
     };
     let shape = FrameShape {
         vardct: None,
@@ -1233,6 +1399,7 @@ fn modular_frame(spec: &EncodeSpec, pixels: &Pixels<'_>, role: FrameRole<'_>) ->
         is_last,
         reference: matches!(role, FrameRole::Reference { .. }).then_some((spec.width, spec.height)),
         patches,
+        placement,
     };
     let mut w = BitWriter::new();
     write_frame_header_and_toc(&mut w, &shape, &toc)?;
@@ -1303,6 +1470,7 @@ fn write_vardct_frame(
     duration: u32,
     is_last: bool,
     distance: f32,
+    placement: Option<FramePlacement>,
 ) -> Result<()> {
     pixels.validate(
         spec.width as usize,
@@ -1310,7 +1478,7 @@ fn write_vardct_frame(
         spec.num_channels(),
         (1i64 << spec.bits) - 1,
     )?;
-    let plain = vardct_frame(spec, pixels, duration, is_last, distance, None)?;
+    let plain = vardct_frame(spec, pixels, duration, is_last, distance, None, placement)?;
     let plan = if spec.patches && spec.animation.is_none() {
         // Added to the frame, a patch is the difference to the colour
         // under it: one entry per glyph and ground.
@@ -1365,6 +1533,7 @@ fn write_vardct_frame(
             is_last,
             distance,
             Some(&dictionary),
+            None,
         )?);
         // The glyphs of the pair are exact to a fraction of a code
         // where the plain frame quantises them: the pair is taken
@@ -1387,6 +1556,7 @@ fn vardct_frame(
     is_last: bool,
     distance: f32,
     dictionary: Option<&BitWriter>,
+    placement: Option<FramePlacement>,
 ) -> Result<Vec<u8>> {
     let n_colour = spec.num_colour();
     let input = crate::vardct_enc::VarDctInput {
@@ -1431,6 +1601,7 @@ fn vardct_frame(
         is_last,
         reference: None,
         patches: dictionary.is_some(),
+        placement,
     };
     let mut w = BitWriter::new();
     write_frame_header_and_toc(&mut w, &shape, &toc)?;
@@ -1458,7 +1629,7 @@ pub fn encode_codestream(spec: &EncodeSpec, frames: &[FrameInput]) -> Result<Vec
     encode_frames(
         spec,
         frames.iter().map(|f| {
-            (
+            FrameSource::new(
                 Pixels::Planes {
                     planes: &f.channels,
                     width,
@@ -1479,7 +1650,7 @@ pub fn encode_codestream_owned(spec: &EncodeSpec, frames: Vec<FrameInput>) -> Re
 /// of a picture is made.
 pub(crate) fn encode_frames<'a>(
     spec: &EncodeSpec,
-    frames: impl ExactSizeIterator<Item = (Pixels<'a>, u32)>,
+    frames: impl ExactSizeIterator<Item = FrameSource<'a>>,
 ) -> Result<Vec<u8>> {
     if frames.len() == 0 {
         return Err(Error::invalid("JXL encoder: no frame to encode"));
@@ -1494,9 +1665,14 @@ pub(crate) fn encode_frames<'a>(
         && spec.vardct_distance.is_some()
         && spec.animation.is_none()
         && frames.len() == 1
-        && let Some(&(pixels, duration)) = frames.peek()
+        && let Some(&only) = frames.peek()
     {
-        let (width, height) = (spec.width as usize, spec.height as usize);
+        let pixels = only.pixels;
+        let (width, height) = only
+            .placement
+            .map_or((spec.width as usize, spec.height as usize), |p| {
+                (p.width as usize, p.height as usize)
+            });
         if width == 0 || height == 0 {
             return Err(Error::invalid("JXL encoder: zero image dimension"));
         }
@@ -1512,8 +1688,8 @@ pub(crate) fn encode_frames<'a>(
                 quality: 100,
                 ..lossy.clone()
             };
-            let lossy = encode_frames(&lossy, std::iter::once((pixels, duration)))?;
-            let exact = encode_frames(&exact, std::iter::once((pixels, duration)))?;
+            let lossy = encode_frames(&lossy, std::iter::once(only))?;
+            let exact = encode_frames(&exact, std::iter::once(only))?;
             return Ok(if exact.len() <= lossy.len() {
                 exact
             } else {
@@ -1524,10 +1700,113 @@ pub(crate) fn encode_frames<'a>(
     let mut w = BitWriter::new();
     write_prelude(&mut w, spec)?;
     let last = frames.len() - 1;
-    for (i, (pixels, duration)) in frames.enumerate() {
-        write_frame(&mut w, spec, pixels, duration, i == last)?;
+    for (i, frame) in frames.enumerate() {
+        write_frame(&mut w, spec, frame, i == last)?;
     }
     Ok(w.into_bytes())
+}
+
+/// One frame for [`encode_frames`]: a view of its samples, its
+/// duration in ticks and, for a layer, its place on the canvas (the
+/// view then holds the layer's own `width × height`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FrameSource<'a> {
+    pub pixels: Pixels<'a>,
+    pub duration: u32,
+    pub placement: Option<FramePlacement>,
+}
+
+impl<'a> FrameSource<'a> {
+    /// A whole-canvas frame.
+    pub(crate) fn new(pixels: Pixels<'a>, duration: u32) -> Self {
+        Self {
+            pixels,
+            duration,
+            placement: None,
+        }
+    }
+}
+
+/// How one layer of a layered animation is written: its frame fields,
+/// and the rectangle a zero-duration clearing frame empties after it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LayerStep {
+    pub placement: FramePlacement,
+    pub clear: Option<FramePlacement>,
+}
+
+/// The frame fields of a layer `rect` (`x, y, width, height`) of a
+/// `canvas` (see [`crate::layer`] for the mapping): the layer blends
+/// over the canvas kept in [`CANVAS_REFERENCE_SLOT`] and is saved back
+/// unless it is disposed; a background disposal is a clearing frame
+/// over the part of the rectangle that is on the canvas. `over` asks
+/// for alpha compositing, which is `kBlend` when the image has alpha
+/// and `kReplace` when it has none. `is_last`: nothing follows, so
+/// nothing is saved or cleared.
+pub(crate) fn plan_layer(
+    canvas: (u32, u32),
+    rect: (i32, i32, u32, u32),
+    over: bool,
+    has_alpha: bool,
+    dispose: crate::layer::LayerDispose,
+    is_last: bool,
+) -> LayerStep {
+    use crate::layer::LayerDispose;
+    let base = FramePlacement {
+        canvas_width: canvas.0,
+        canvas_height: canvas.1,
+        x0: rect.0,
+        y0: rect.1,
+        width: rect.2,
+        height: rect.3,
+        blend: over && has_alpha,
+        source: CANVAS_REFERENCE_SLOT,
+        save_as_reference: 0,
+        name: "",
+    };
+    let keep = matches!(dispose, LayerDispose::None | LayerDispose::Unspecified);
+    let clear = (dispose == LayerDispose::Background && !is_last)
+        .then(|| crate::layer::clip_rect(rect.0, rect.1, rect.2, rect.3, canvas.0, canvas.1))
+        .flatten()
+        .map(|(x, y, w, h)| FramePlacement {
+            x0: x as i32,
+            y0: y as i32,
+            width: w,
+            height: h,
+            blend: false,
+            save_as_reference: CANVAS_REFERENCE_SLOT,
+            ..base
+        });
+    LayerStep {
+        placement: FramePlacement {
+            save_as_reference: if keep && !is_last {
+                CANVAS_REFERENCE_SLOT
+            } else {
+                0
+            },
+            ..base
+        },
+        clear,
+    }
+}
+
+/// The channels of a clearing frame: `width × height` samples of
+/// `fill` per channel (codestream order).
+pub(crate) fn fill_planes(width: u32, height: u32, fill: &[i32]) -> Vec<Vec<i32>> {
+    let n = width as usize * height as usize;
+    fill.iter().map(|&v| vec![v; n]).collect()
+}
+
+/// Append one frame of `spec`'s image to a byte-aligned writer (the
+/// `jpegxl` muxer's clearing and background frames).
+#[cfg(feature = "registry")]
+pub(crate) fn append_frame(
+    w: &mut BitWriter,
+    spec: &EncodeSpec,
+    frame: FrameSource<'_>,
+    is_last: bool,
+) -> Result<()> {
+    write_frame(w, spec, frame, is_last)
 }
 
 // ---- container -----------------------------------------------------------------

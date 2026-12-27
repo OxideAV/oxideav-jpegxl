@@ -23,8 +23,13 @@
 //! ones), so only the first packet carries bytes — the whole file —
 //! and the following packets are zero-length pacing packets that
 //! release the next frame from the decoder; `metadata()` carries
-//! `("loop_count", n)` (`0` = forever) plus `("icc" | "exif" | "xmp",
-//! "present")` flags, and the stream's `CodecParameters::blobs` carry
+//! `("loop_count", n)` ([`LOOP_COUNT_KEY`]: `AnimationHeader.num_loops`,
+//! the number of plays, `0` = forever), `("background_color",
+//! "#000000ff")` ([`BACKGROUND_COLOR_KEY`]) when the animation has no
+//! alpha channel — its canvas starts as opaque black; with alpha it
+//! starts transparent, the default, and nothing is stated — plus
+//! `("icc" | "exif" | "xmp", "present")` flags, and the stream's
+//! `CodecParameters::blobs` carry
 //! the codestream ICC profile and the `Exif` / `xml ` box payloads as
 //! `BlobKind::ICC` / `EXIF` / `XMP` (the decoder repeats them on the
 //! first frame).
@@ -37,9 +42,24 @@
 //! header is re-emitted with the packet's `duration` in ticks (the
 //! last packet becomes `is_last`), and the frames' TOCs and section
 //! bytes are copied verbatim. Metadata boxes of the first packet are
-//! kept. Only frames of this crate's encoder shape (plain `kModular`,
-//! `kReplace`, no crop / upsampling / restoration filter) can be
-//! re-timed; anything else is `Unsupported`.
+//! kept. `num_loops` is the stream option `loop_count`
+//! ([`LOOP_COUNT_KEY`]; plays, `0` = forever, the default).
+//!
+//! A packet whose frame is a layer (a crop, `kBlend`, or a disposal —
+//! what the registry encoder writes for a frame carrying a layer
+//! record, see [`crate::layer`]) makes the animation a layered one:
+//! every frame then blends over the canvas kept in `Reference[1]` and
+//! is saved back unless it is disposed, and a background disposal is
+//! followed by a zero-duration clearing frame. `set_metadata` takes
+//! [`BACKGROUND_COLOR_KEY`]: a colour other than zero samples (the
+//! canvas an animation starts from) is written as a zero-duration
+//! whole-canvas frame in front, and is what a background disposal
+//! clears to.
+//!
+//! Only frames of this crate's encoder shapes (`kModular` or XYB
+//! `kVarDCT`, `kReplace` or `kBlend`, no upsampling / custom
+//! restoration filter) can be re-timed; anything else is
+//! `Unsupported`.
 //!
 //! Lives behind the `registry` feature.
 
@@ -56,11 +76,42 @@ use crate::api::describe;
 use crate::bitwriter::BitWriter;
 use crate::encoder::{AnimationSpec, ColourSpec, EncodeSpec, FrameShape};
 use crate::frame_header::{BlendMode, Encoding, FrameType};
+use crate::layer::LayerDispose;
 use crate::metadata_fdis::{ColourSpace, ExtraChannelType};
 use crate::registry::{OPTION_PACING, PACING_PACKET, blobs_of_metadata, to_color_signal};
 
 /// The container name (both signatures).
 pub const CONTAINER_NAME: &str = "jpegxl";
+
+/// Metadata key (demuxer) and stream option (muxer) of the animation's
+/// play count: `AnimationHeader.num_loops`, the number of times the
+/// animation is played, `0` = forever.
+pub const LOOP_COUNT_KEY: &str = "loop_count";
+
+/// Metadata key of the animation's background colour, straight RGBA
+/// in hexadecimal (`#rrggbbaa` or `#rrrrggggbbbbaaaa`; `#rrggbb` is
+/// opaque) — the gateway's `BACKGROUND_COLOR_KEY`.
+pub const BACKGROUND_COLOR_KEY: &str = "background_color";
+
+/// Read a [`BACKGROUND_COLOR_KEY`] value as straight 16-bit RGBA.
+fn parse_background(value: &str) -> Option<[u16; 4]> {
+    let hex = value.trim();
+    let hex = hex.strip_prefix('#').unwrap_or(hex);
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let digits = match hex.len() {
+        6 | 8 => 2,
+        16 => 4,
+        _ => return None,
+    };
+    let mut out = [u16::MAX; 4];
+    for (i, o) in out.iter_mut().enumerate().take(hex.len() / digits) {
+        let v = u16::from_str_radix(&hex[i * digits..][..digits], 16).ok()?;
+        *o = if digits == 2 { v * 257 } else { v };
+    }
+    Some(out)
+}
 
 /// Register the demuxer, the muxer, the probe and the `.jxl` extension.
 pub fn register(reg: &mut ContainerRegistry) {
@@ -129,7 +180,13 @@ pub fn open_demuxer(
     let total: i64 = ticks.iter().sum();
     let mut metadata = Vec::new();
     if let Some(a) = d.animation {
-        metadata.push(("loop_count".to_owned(), a.loops.to_string()));
+        metadata.push((LOOP_COUNT_KEY.to_owned(), a.loops.to_string()));
+        if !d.has_alpha {
+            // The canvas starts as zero samples: without an alpha
+            // channel that is opaque black, which is what a frame that
+            // does not cover the canvas leaves around itself.
+            metadata.push((BACKGROUND_COLOR_KEY.to_owned(), "#000000ff".to_owned()));
+        }
     }
     for (flag, present) in [("icc", d.has_icc), ("exif", d.has_exif), ("xmp", d.has_xmp)] {
         if present {
@@ -215,10 +272,20 @@ pub fn open_muxer(output: Box<dyn WriteSeek>, streams: &[StreamInfo]) -> Result<
             stream.params.codec_id
         )));
     }
+    let num_loops = match stream.params.options.get(LOOP_COUNT_KEY) {
+        None => 0,
+        Some(v) => v.trim().parse::<u32>().map_err(|_| {
+            Error::invalid(format!(
+                "jpegxl muxer: option {LOOP_COUNT_KEY}={v:?} is not a play count (0 = forever)"
+            ))
+        })?,
+    };
     Ok(Box::new(JxlMuxer {
         out: Some(output),
         time_base: stream.time_base,
         packets: Vec::new(),
+        num_loops,
+        background: None,
     }))
 }
 
@@ -226,6 +293,10 @@ struct JxlMuxer {
     out: Option<Box<dyn WriteSeek>>,
     time_base: TimeBase,
     packets: Vec<Packet>,
+    /// `AnimationHeader.num_loops` (the stream's `loop_count` option).
+    num_loops: u32,
+    /// The `background_color` pair of `set_metadata`.
+    background: Option<[u16; 4]>,
 }
 
 impl Muxer for JxlMuxer {
@@ -257,11 +328,36 @@ impl Muxer for JxlMuxer {
         let bytes = match self.packets.len() {
             0 => return Err(Error::invalid("jpegxl muxer: no packet to write")),
             1 => std::mem::take(&mut self.packets[0].data),
-            _ => splice_animation(&self.packets, self.time_base)?,
+            _ => splice_animation(
+                &self.packets,
+                self.time_base,
+                self.num_loops,
+                self.background,
+            )?,
         };
         out.write_all(&bytes)?;
         out.flush()?;
         Ok(())
+    }
+
+    /// Only [`BACKGROUND_COLOR_KEY`] is carried (JPEG XL has no text
+    /// metadata of its own); other pairs are left out.
+    fn set_metadata(&mut self, metadata: &[(String, String)]) -> Result<()> {
+        self.background = None;
+        for (key, value) in metadata {
+            if key == BACKGROUND_COLOR_KEY {
+                self.background = Some(parse_background(value).ok_or_else(|| {
+                    Error::invalid(format!(
+                        "jpegxl muxer: {BACKGROUND_COLOR_KEY}={value:?} is not #rrggbbaa"
+                    ))
+                })?);
+            }
+        }
+        Ok(())
+    }
+
+    fn carries_metadata_key(&self, key: &str) -> bool {
+        key == BACKGROUND_COLOR_KEY
     }
 }
 
@@ -276,9 +372,25 @@ struct StillParts {
     sections: Vec<u8>,
     exif: Option<Vec<u8>>,
     xmp: Option<Vec<u8>>,
+    /// The frame's crop (`x0, y0, width, height`), when it has one.
+    rect: Option<(i32, i32, u32, u32)>,
+    /// `kBlend` instead of `kReplace`.
+    over: bool,
+    /// The disposal the frame's name states.
+    dispose: LayerDispose,
 }
 
-fn parse_still(bytes: &[u8]) -> Result<StillParts> {
+impl StillParts {
+    /// The frame is a layer: it says something a whole-canvas
+    /// `kReplace` frame does not.
+    fn is_layer(&self) -> bool {
+        self.rect.is_some() || self.over || self.dispose != LayerDispose::Unspecified
+    }
+}
+
+/// Parse one packet; `with_sections: false` reads the headers only
+/// (`toc`, `sections` and the metadata boxes stay empty).
+fn parse_still(bytes: &[u8], with_sections: bool) -> Result<StillParts> {
     let opened = crate::open(bytes)?;
     let prelude = crate::read_prelude_at_level(&opened.codestream, opened.level())?;
     let md = &prelude.metadata;
@@ -330,20 +442,29 @@ fn parse_still(bytes: &[u8]) -> Result<StillParts> {
     } else {
         !md.xyb_encoded && fh.flags == 0
     };
+    // A layer's disposal travels as its frame name (the registry
+    // encoder's convention; a lone frame's header has no field for it).
+    let dispose = crate::encoder::DISPOSE_NAMES
+        .iter()
+        .find(|(_, name)| *name == fh.name)
+        .map_or(LayerDispose::Unspecified, |(d, _)| *d);
     let canonical = fh.frame_type == FrameType::Regular
         && shape_ok
         && !fh.do_ycbcr
         && fh.upsampling == 1
         && fh.ec_upsampling.iter().all(|&u| u == 1)
         && fh.passes.num_passes == 1
-        && !fh.have_crop
-        && fh.blending_info.mode == BlendMode::Replace
+        && (fh.blending_info.mode == BlendMode::Replace
+            || (fh.blending_info.mode == BlendMode::Blend
+                && alpha
+                && fh.blending_info.alpha_channel == 0
+                && !fh.blending_info.clamp))
         && fh
             .ec_blending_info
             .iter()
-            .all(|b| b.mode == BlendMode::Replace)
+            .all(|b| b.mode == fh.blending_info.mode && b.alpha_channel == 0 && !b.clamp)
         && fh.is_last
-        && fh.name.is_empty()
+        && (fh.name.is_empty() || dispose != LayerDispose::Unspecified)
         && (vardct || (!rf.gab && rf.epf_iters == 0))
         && !rf.gab_custom
         && !rf.epf_sharp_custom
@@ -354,20 +475,27 @@ fn parse_still(bytes: &[u8]) -> Result<StillParts> {
         && !toc.permuted;
     if !canonical {
         return Err(Error::Unsupported(
-            "jpegxl muxer: the frame is not a plain Modular or XYB VarDCT still (kReplace, no \
-             crop / upsampling / image features / custom restoration filter / TOC permutation) and \
-             cannot be re-timed"
+            "jpegxl muxer: the frame is not a plain Modular or XYB VarDCT still (kReplace or \
+             kBlend, no upsampling / image features / custom restoration filter / TOC \
+             permutation) and cannot be re-timed"
                 .into(),
         ));
     }
     let data_start = br.bytes_consumed();
     let total: usize = toc.entries.iter().map(|&e| e as usize).sum();
-    let sections = slice
-        .get(data_start..data_start + total)
-        .ok_or_else(|| Error::invalid("jpegxl muxer: TOC exceeds the frame data"))?
-        .to_vec();
     let mut meta = crate::image::Metadata::new();
-    crate::api::container_metadata(opened.file.as_ref(), &mut meta);
+    let (toc_entries, sections) = if with_sections {
+        crate::api::container_metadata(opened.file.as_ref(), &mut meta);
+        (
+            toc.entries.clone(),
+            slice
+                .get(data_start..data_start + total)
+                .ok_or_else(|| Error::invalid("jpegxl muxer: TOC exceeds the frame data"))?
+                .to_vec(),
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
     Ok(StillParts {
         spec: EncodeSpec {
             width: prelude.size.width,
@@ -395,11 +523,33 @@ fn parse_still(bytes: &[u8]) -> Result<StillParts> {
             epf_iters: rf.epf_iters,
         }),
         group_size_shift: fh.group_size_shift,
-        toc: toc.entries.clone(),
+        toc: toc_entries,
         sections,
         exif: meta.exif,
         xmp: meta.xmp,
+        rect: fh.have_crop.then_some((fh.x0, fh.y0, fh.width, fh.height)),
+        over: fh.blending_info.mode == BlendMode::Blend,
+        dispose,
     })
+}
+
+/// The codestream samples of a background colour (straight 16-bit
+/// RGBA) for `spec`'s channels: grey is the mean of the three colours,
+/// every sample is scaled to the image depth. `None` when they are all
+/// zero — the canvas a JPEG XL animation starts from anyway.
+fn background_fill(spec: &EncodeSpec, rgba: [u16; 4]) -> Option<Vec<i32>> {
+    let max = (1u64 << spec.bits) - 1;
+    let scale = |v: u64| ((v * max + 32767) / 65535) as i32;
+    let [r, g, b, a] = rgba.map(u64::from);
+    let mut fill = if spec.grey {
+        vec![scale((r + g + b + 1) / 3)]
+    } else {
+        vec![scale(r), scale(g), scale(b)]
+    };
+    if spec.alpha {
+        fill.push(scale(a));
+    }
+    fill.iter().any(|&v| v != 0).then_some(fill)
 }
 
 /// Durations in ticks: the packet's own `duration`, else the gap to
@@ -422,8 +572,21 @@ fn durations_in_ticks(packets: &[Packet]) -> Vec<u32> {
 
 /// Splice one still per packet into an animated codestream (boxed when
 /// the first packet carried metadata boxes).
-fn splice_animation(packets: &[Packet], time_base: TimeBase) -> Result<Vec<u8>> {
-    let first = parse_still(&packets[0].data)?;
+///
+/// When no packet is a layer and no background is asked for, every
+/// frame is written as it always was: the whole canvas, `kReplace`,
+/// not saved. Otherwise the frames follow [`crate::layer`]'s mapping —
+/// each blends over the canvas kept in `Reference[1]` and is saved
+/// back unless it is disposed, a background disposal is followed by a
+/// zero-duration clearing frame, and a background other than zero
+/// samples is a zero-duration frame of that colour in front.
+fn splice_animation(
+    packets: &[Packet],
+    time_base: TimeBase,
+    num_loops: u32,
+    background: Option<[u16; 4]>,
+) -> Result<Vec<u8>> {
+    let first = parse_still(&packets[0].data, true)?;
     let (num, den) = (time_base.0.num, time_base.0.den);
     let (tps_numerator, tps_denominator) =
         if num > 0 && den > 0 && den <= u32::MAX as i64 && num <= u32::MAX as i64 {
@@ -436,17 +599,64 @@ fn splice_animation(packets: &[Packet], time_base: TimeBase) -> Result<Vec<u8>> 
     spec.animation = Some(AnimationSpec {
         tps_numerator,
         tps_denominator,
-        num_loops: 0,
+        num_loops,
     });
+    let fill = background.and_then(|rgba| background_fill(&spec, rgba));
+    let mut layered = fill.is_some() || first.is_layer();
+    for pkt in &packets[1..] {
+        if layered {
+            break;
+        }
+        layered = parse_still(&pkt.data, false)?.is_layer();
+    }
+    let canvas = (spec.width, spec.height);
+    // A frame of the stream's own coder holding one value per channel
+    // (the background, or the zeros a disposal clears to).
+    let flat_spec = EncodeSpec {
+        patches: false,
+        exact_when_smaller: false,
+        threads: 1,
+        ..spec.clone()
+    };
+    let channels = usize::from(!spec.grey) * 2 + 1 + usize::from(spec.alpha);
+    let values = fill.clone().unwrap_or_else(|| vec![0i32; channels]);
+    let write_flat = |w: &mut BitWriter, placement: crate::encoder::FramePlacement| {
+        let planes = crate::encoder::fill_planes(placement.width, placement.height, &values);
+        crate::encoder::append_frame(
+            w,
+            &flat_spec,
+            crate::encoder::FrameSource {
+                pixels: crate::enc_source::Pixels::Planes {
+                    planes: &planes,
+                    width: placement.width as usize,
+                },
+                duration: 0,
+                placement: Some(placement),
+            },
+            false,
+        )
+    };
     let ticks = durations_in_ticks(packets);
     let mut w = BitWriter::new();
     crate::encoder::write_prelude(&mut w, &spec)?;
+    if fill.is_some() {
+        // The background: the whole canvas, saved for the first layer.
+        let whole = crate::encoder::plan_layer(
+            canvas,
+            (0, 0, canvas.0, canvas.1),
+            false,
+            spec.alpha,
+            LayerDispose::None,
+            false,
+        );
+        write_flat(&mut w, whole.placement)?;
+    }
     let last = packets.len() - 1;
     for (i, pkt) in packets.iter().enumerate() {
         let parts = if i == 0 {
             first.clone()
         } else {
-            parse_still(&pkt.data)?
+            parse_still(&pkt.data, true)?
         };
         let mut other = parts.spec.clone();
         other.animation = spec.animation;
@@ -466,6 +676,16 @@ fn splice_animation(packets: &[Packet], time_base: TimeBase) -> Result<Vec<u8>> 
                 spec.alpha
             )));
         }
+        let step = layered.then(|| {
+            crate::encoder::plan_layer(
+                canvas,
+                parts.rect.unwrap_or((0, 0, canvas.0, canvas.1)),
+                parts.over,
+                spec.alpha,
+                parts.dispose,
+                i == last,
+            )
+        });
         let shape = FrameShape {
             vardct: parts.vardct,
             xyb: parts.vardct.is_some(),
@@ -476,9 +696,13 @@ fn splice_animation(packets: &[Packet], time_base: TimeBase) -> Result<Vec<u8>> 
             is_last: i == last,
             reference: None,
             patches: false,
+            placement: step.map(|s| s.placement),
         };
         crate::encoder::write_frame_header_and_toc(&mut w, &shape, &parts.toc)?;
         w.write_bytes(&parts.sections);
+        if let Some(clear) = step.and_then(|s| s.clear) {
+            write_flat(&mut w, clear)?;
+        }
     }
     let codestream = w.into_bytes();
     if first.exif.is_some() || first.xmp.is_some() {

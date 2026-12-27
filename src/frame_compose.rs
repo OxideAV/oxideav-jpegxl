@@ -139,6 +139,23 @@ pub struct FrameComposeMeta {
 }
 
 impl FrameComposeMeta {
+    /// Table F.2 `can_reference` for a frame that is part of the image:
+    /// `!is_last and (duration == 0 or save_as_reference != 0)`.
+    pub fn can_reference(&self) -> bool {
+        !self.is_last && (self.duration == 0 || self.save_as_reference != 0)
+    }
+
+    /// Whether the composed frame does not depend on its source: the
+    /// `fw × fh` frame covers a `cw × ch` canvas and every channel is
+    /// replaced (Table F.2 `resets_canvas`, alpha included).
+    pub(crate) fn resets_canvas(&self, fw: usize, fh: usize, cw: usize, ch: usize) -> bool {
+        self.mode == BlendMode::Replace
+            && (self.alpha_plane.is_none() || self.alpha_mode == BlendMode::Replace)
+            && self.x0 <= 0
+            && self.y0 <= 0
+            && self.x0 as i64 + fw as i64 >= cw as i64
+            && self.y0 as i64 + fh as i64 >= ch as i64
+    }
     /// Compose metadata for a plain RGB frame (no alpha channel).
     /// Mirrors the Table C.7 field order — the §C.2 bundle simply has
     /// this many fields.
@@ -194,6 +211,9 @@ pub struct ComposeState {
     /// so using such a slot as a blending source is refused precisely
     /// instead of blending the wrong domain.
     pre_ct_recorded: [bool; 4],
+    /// Colour planes at the head of every frame's plane stack: 3, or 1
+    /// for a grey image whose frames decode to a single colour plane.
+    colour_planes: usize,
 }
 
 impl ComposeState {
@@ -242,7 +262,23 @@ impl ComposeState {
             store,
             reference: [None, None, None, None],
             pre_ct_recorded: [false; 4],
+            colour_planes: 3,
         })
+    }
+
+    /// The same state for frames whose plane stack starts with
+    /// `colour_planes` colour planes (1 for grey, else 3); the extra
+    /// channels follow.
+    pub(crate) fn set_colour_planes(&mut self, colour_planes: usize) -> Result<()> {
+        if colour_planes != self.colour_planes && self.reference.iter().any(Option::is_some) {
+            return Err(Error::Unsupported(
+                "jxl frame composition: a grey image mixes one- and three-plane frames \
+                 across saved references"
+                    .into(),
+            ));
+        }
+        self.colour_planes = colour_planes;
+        Ok(())
     }
 
     /// Bytes per sample of the plane layout (1, 2 or 4).
@@ -314,10 +350,11 @@ impl ComposeState {
         meta: &FrameComposeMeta,
     ) -> Result<RawFrame> {
         let n_planes = newf.len();
-        if n_planes < 3 {
+        let n_colour = self.colour_planes;
+        if n_planes < n_colour {
             return Err(Error::Unsupported(format!(
-                "jxl frame composition: {n_planes}-plane frame — need at least the three \
-                 colour planes"
+                "jxl frame composition: {n_planes}-plane frame — need at least the \
+                 {n_colour} colour plane(s)"
             )));
         }
         for (c, p) in newf.iter().enumerate() {
@@ -329,7 +366,7 @@ impl ComposeState {
             }
         }
         if let Some(a) = meta.alpha_plane
-            && (a < 3 || a >= n_planes)
+            && (a < n_colour || a >= n_planes)
         {
             return Err(Error::InvalidData(format!(
                 "JXL frame composition: alpha plane index {a} out of range for a \
@@ -414,7 +451,7 @@ impl ComposeState {
         // Blend the colour channels over the frame rectangle per
         // Table C.8 — pure float arithmetic, NO clamping of results
         // (out-of-range intermediates are meaningful; see module docs).
-        for (c, plane) in planes.iter_mut().enumerate().take(3) {
+        for (c, plane) in planes.iter_mut().enumerate().take(n_colour) {
             let new = &newf[c];
             for fy in 0..ch {
                 let src_row = (sy0 + fy) * fw + sx0;
@@ -484,7 +521,7 @@ impl ComposeState {
         // formulas otherwise. Non-alpha extra channels only support
         // kReplace for now (no staged fixture carries a second extra
         // channel through a blend chain).
-        for (c, plane) in planes.iter_mut().enumerate().skip(3) {
+        for (c, plane) in planes.iter_mut().enumerate().skip(n_colour) {
             let is_alpha = meta.alpha_plane == Some(c);
             let mode = if is_alpha {
                 meta.alpha_mode
@@ -530,15 +567,19 @@ impl ComposeState {
 
         // Record Reference[save_as_reference] post-blend (unclamped
         // float domain — later frames may bring out-of-range samples
-        // back into range).
-        if meta.save_as_reference != 0 {
+        // back into range). Table F.2 `can_reference`: a frame that is
+        // not the last one is recorded when it names a slot, and a
+        // zero-duration one always — in `Reference[0]` when it names
+        // none, which is what the default `source = 0` of the layers
+        // after it reads.
+        if meta.can_reference() {
             let slot = meta.save_as_reference as usize;
             if slot >= self.reference.len() {
                 return Err(Error::InvalidData(format!(
                     "JXL frame composition: save_as_reference {slot} out of range"
                 )));
             }
-            if meta.save_before_ct {
+            if meta.save_before_ct && meta.save_as_reference != 0 {
                 // §C.2: the recording is in the pre-CT domain — it
                 // lives in the walk-level pre-CT store (the §K.2 patch
                 // renderer's input, round 441), not in the composer's

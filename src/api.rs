@@ -12,6 +12,7 @@ use crate::enc_source::Pixels;
 use crate::encoder::{AnimationSpec, ColourSpec, EncodeSpec};
 use crate::error::{Error, Result};
 use crate::image::{ColorInfo, ColorRange, JxlImage, Metadata, PixelFormat, Plane, RawFrame};
+use crate::layer::{LayerBlend, LayerDispose, LayerRecord};
 use crate::metadata_fdis::{
     ColourSpace, ExtraChannelType, ImageMetadataFdis, Primaries, TransferFunction,
 };
@@ -127,6 +128,13 @@ pub struct Frame {
     /// Whether the frame is presented (`duration > 0 || is_last`);
     /// always `true` when coalescing.
     pub presented: bool,
+    /// The frame as a layer of the image canvas: set by the layer
+    /// decode mode ([`DecodeOptions::layers`]), where `image` holds
+    /// the record's `width × height` rather than the canvas; read by
+    /// [`encode_all`], which then writes the frame as that
+    /// sub-rectangle with its blending and disposal (see
+    /// [`crate::layer`]). `None`: the frame is the whole canvas.
+    pub layer: Option<LayerRecord>,
 }
 
 impl Frame {
@@ -141,7 +149,14 @@ impl Frame {
             x: 0,
             y: 0,
             presented: true,
+            layer: None,
         }
+    }
+
+    /// Builder: set `layer`.
+    pub fn with_layer(mut self, layer: impl Into<Option<LayerRecord>>) -> Self {
+        self.layer = layer.into();
+        self
     }
 
     /// Builder: set `delay`.
@@ -351,6 +366,8 @@ pub(crate) struct Described {
     pub has_icc: bool,
     pub has_exif: bool,
     pub has_xmp: bool,
+    /// Whether an alpha extra channel is declared.
+    pub has_alpha: bool,
     /// The codestream ICC profile and the first `Exif` / `xml ` box
     /// payloads (the stream-level metadata blobs).
     pub metadata: Metadata,
@@ -406,6 +423,7 @@ pub(crate) fn describe(bytes: &[u8]) -> Result<Described> {
         has_icc: md.colour_encoding.want_icc,
         has_exif,
         has_xmp,
+        has_alpha,
         metadata,
     })
 }
@@ -477,7 +495,9 @@ pub fn decode_all(bytes: &[u8]) -> Result<Vec<Frame>> {
 
 /// [`decode_all`] with options. With [`DecodeOptions::coalesce`] off,
 /// every frame of the array is returned un-composed at its own
-/// frame-rectangle geometry (see [`Frame::x`]).
+/// frame-rectangle geometry (see [`Frame::x`]); with
+/// [`DecodeOptions::layers`] on, every presented frame is returned as
+/// a layer of the canvas (see [`Frame::layer`]).
 pub fn decode_all_with(bytes: &[u8], opts: &DecodeOptions) -> Result<Vec<Frame>> {
     let opened = open(bytes)?;
     let prelude = read_prelude_at_level(&opened.codestream, opened.level())?;
@@ -490,6 +510,12 @@ pub fn decode_all_with(bytes: &[u8], opts: &DecodeOptions) -> Result<Vec<Frame>>
         // A transcode is one presented full frame: the same planar image
         // `decode` returns, in either coalescing mode.
         let image = decode_transcode_image(&opened, &prelude, t, None, true)?;
+        let layer = opts.layers.then(|| {
+            LayerRecord::new(image.width, image.height)
+                .with_canvas(image.width, image.height)
+                .with_blend(LayerBlend::Source)
+                .with_dispose(LayerDispose::None)
+        });
         return Ok(vec![Frame {
             image,
             delay: None,
@@ -498,9 +524,13 @@ pub fn decode_all_with(bytes: &[u8], opts: &DecodeOptions) -> Result<Vec<Frame>>
             x: 0,
             y: 0,
             presented: true,
+            layer,
         }]);
     }
-    let mode = if opts.coalesce {
+    let (canvas_width, canvas_height) = oriented_size(&prelude);
+    let mode = if opts.layers {
+        SequenceMode::PresentedLayers
+    } else if opts.coalesce {
         SequenceMode::Coalesced
     } else {
         SequenceMode::Layers
@@ -519,6 +549,7 @@ pub fn decode_all_with(bytes: &[u8], opts: &DecodeOptions) -> Result<Vec<Frame>>
             x0,
             y0,
             presented,
+            layer,
         } = f;
         // Metadata rides on the first frame only (one ICC / Exif / XMP
         // per file).
@@ -529,6 +560,13 @@ pub fn decode_all_with(bytes: &[u8], opts: &DecodeOptions) -> Result<Vec<Frame>>
             opened.file.as_ref(),
             i == 0,
         )?;
+        let layer = layer.map(|(blend, dispose)| {
+            LayerRecord::new(image.width, image.height)
+                .with_canvas(canvas_width, canvas_height)
+                .with_offset(x0, y0)
+                .with_blend(blend)
+                .with_dispose(dispose)
+        });
         out.push(Frame {
             image,
             delay: anim.map(|a| a.tick_duration(duration)),
@@ -537,6 +575,7 @@ pub fn decode_all_with(bytes: &[u8], opts: &DecodeOptions) -> Result<Vec<Frame>>
             x: x0,
             y: y0,
             presented,
+            layer,
         });
     }
     Ok(out)
@@ -621,7 +660,7 @@ fn encode_input(image: &JxlImage) -> Result<EncodeInput<'_>> {
 
 fn encode_spec(
     input: &EncodeInput<'_>,
-    image: &JxlImage,
+    (width, height): (u32, u32),
     opts: &EncodeOptions,
     animation: Option<AnimationSpec>,
 ) -> EncodeSpec {
@@ -644,8 +683,8 @@ fn encode_spec(
         _ => opts.quality.min(100),
     };
     EncodeSpec {
-        width: image.width,
-        height: image.height,
+        width,
+        height,
         bits: input.bits,
         grey: input.grey,
         alpha: input.alpha,
@@ -684,8 +723,11 @@ fn finish_file(codestream: Vec<u8>, meta: &Metadata, opts: &EncodeOptions) -> Re
 /// layout is `Error::Unsupported`.
 pub fn encode(image: &JxlImage, opts: &EncodeOptions) -> Result<Vec<u8>> {
     let input = encode_input(image)?;
-    let spec = encode_spec(&input, image, opts, None);
-    let cs = crate::encoder::encode_frames(&spec, std::iter::once((input.pixels, 0)))?;
+    let spec = encode_spec(&input, (image.width, image.height), opts, None);
+    let cs = crate::encoder::encode_frames(
+        &spec,
+        std::iter::once(crate::encoder::FrameSource::new(input.pixels, 0)),
+    )?;
     finish_file(cs, &image.metadata, opts)
 }
 
@@ -706,17 +748,39 @@ pub fn encode_to<W: Write>(image: &JxlImage, opts: &EncodeOptions, mut w: W) -> 
     Ok(())
 }
 
-/// Encode an animation: one `kModular` frame per input picture with
-/// the `AnimationHeader` of [`EncodeOptions::animation`] (or a 1000 Hz
-/// tick and millisecond delays). Every frame must share the first
-/// frame's geometry, layout and depth (`Error::Unsupported` names the
-/// mismatch); metadata (ICC / Exif / XMP) is taken from the first
-/// frame. A single frame is a still, as with [`encode`].
+/// Encode an animation: one frame per input picture with the
+/// `AnimationHeader` of [`EncodeOptions::animation`] (or a 1000 Hz
+/// tick, millisecond delays and an endless loop). Every frame must
+/// share the first frame's layout and depth, and — unless it is a
+/// layer — its geometry (`Error::Unsupported` names the mismatch);
+/// metadata (ICC / Exif / XMP) is taken from the first frame. A single
+/// frame is a still, as with [`encode`].
+///
+/// A frame with a [`Frame::layer`] record is written as that
+/// sub-rectangle of the canvas with the record's blending and disposal
+/// (see [`crate::layer`] for the mapping onto frame headers). The
+/// canvas is the first non-zero canvas size the records state, else
+/// the first frame's own size; frames without a record are whole
+/// canvases that replace it and stay. With no record anywhere the
+/// output is what it was before layers existed.
 pub fn encode_all(frames: &[Frame], opts: &EncodeOptions) -> Result<Vec<u8>> {
+    encode_layers(frames, opts, false)
+}
+
+/// [`encode_all`]; `name_disposal` also writes each layer's disposal
+/// as its frame name ([`crate::encoder::DISPOSE_NAMES`]) — what the
+/// registry encoder does for the lone layer of a packet, whose frame
+/// header has no field for it.
+pub(crate) fn encode_layers(
+    frames: &[Frame],
+    opts: &EncodeOptions,
+    name_disposal: bool,
+) -> Result<Vec<u8>> {
     let Some(first) = frames.first() else {
         return Err(Error::invalid("JPEG XL encoder: no frame to encode"));
     };
-    if frames.len() == 1 {
+    let layered = frames.iter().any(|f| f.layer.is_some());
+    if frames.len() == 1 && !layered {
         return encode(&first.image, opts);
     }
     let (anim, ticks): (AnimationSpec, Vec<u32>) = match opts.animation {
@@ -748,16 +812,87 @@ pub fn encode_all(frames: &[Frame], opts: &EncodeOptions) -> Result<Vec<u8>> {
                 .collect(),
         ),
     };
+    let canvas = frames
+        .iter()
+        .filter_map(|f| f.layer)
+        .find(|l| l.canvas_width != 0 && l.canvas_height != 0)
+        .map_or((first.image.width, first.image.height), |l| {
+            (l.canvas_width, l.canvas_height)
+        });
     let first_input = encode_input(&first.image)?;
-    let spec = encode_spec(&first_input, &first.image, opts, Some(anim));
-    let mut inputs = Vec::with_capacity(frames.len());
-    inputs.push((first_input.pixels, ticks[0]));
-    for (i, f) in frames.iter().enumerate().skip(1) {
+    let animation = (frames.len() > 1).then_some(anim);
+    let spec = encode_spec(&first_input, canvas, opts, animation);
+    let last = frames.len() - 1;
+    // The frame fields of every layer, and the clearing frames the
+    // background disposals need (their samples live here while the
+    // frame list below views them).
+    let mut steps = Vec::with_capacity(if layered { frames.len() } else { 0 });
+    let mut clears: Vec<Vec<Vec<i32>>> = Vec::new();
+    if layered {
+        for (i, f) in frames.iter().enumerate() {
+            let img = &f.image;
+            let record = match f.layer {
+                Some(l) => {
+                    if (l.width, l.height) != (img.width, img.height) {
+                        return Err(Error::invalid(format!(
+                            "JPEG XL encoder: frame {i} is {}×{}, its layer record says {}×{}",
+                            img.width, img.height, l.width, l.height
+                        )));
+                    }
+                    if (l.canvas_width != 0 && l.canvas_width != canvas.0)
+                        || (l.canvas_height != 0 && l.canvas_height != canvas.1)
+                    {
+                        return Err(Error::unsupported(format!(
+                            "JPEG XL encoder: frame {i} is on a {}×{} canvas, the animation's is \
+                             {}×{} — an animation has one canvas",
+                            l.canvas_width, l.canvas_height, canvas.0, canvas.1
+                        )));
+                    }
+                    l
+                }
+                // A whole canvas that replaces what is there and stays.
+                None => LayerRecord::new(img.width, img.height)
+                    .with_blend(LayerBlend::Source)
+                    .with_dispose(LayerDispose::None),
+            };
+            if f.layer.is_none() && (img.width, img.height) != canvas {
+                return Err(Error::unsupported(format!(
+                    "JPEG XL encoder: frame {i} is {}×{} without a layer record, the canvas is \
+                     {}×{}",
+                    img.width, img.height, canvas.0, canvas.1
+                )));
+            }
+            let mut step = crate::encoder::plan_layer(
+                canvas,
+                (record.x, record.y, record.width, record.height),
+                record.blend == LayerBlend::Over,
+                first_input.alpha,
+                record.dispose,
+                i == last,
+            );
+            if name_disposal {
+                step.placement.name = crate::encoder::DISPOSE_NAMES
+                    .iter()
+                    .find(|(d, _)| *d == record.dispose)
+                    .map_or("", |(_, name)| name);
+            }
+            if let Some(c) = step.clear {
+                clears.push(crate::encoder::fill_planes(
+                    c.width,
+                    c.height,
+                    &vec![0; spec_channels(&first_input)],
+                ));
+            }
+            steps.push(step);
+        }
+    }
+    let mut clears = clears.iter();
+    let mut inputs = Vec::with_capacity(frames.len() + clears.len());
+    for (i, f) in frames.iter().enumerate() {
         let img = &f.image;
-        if img.width != first.image.width
-            || img.height != first.image.height
-            || img.format != first.image.format
+        if img.format != first.image.format
             || img.bits_per_sample != first.image.bits_per_sample
+            || (!layered && (img.width, img.height) != canvas)
         {
             return Err(Error::unsupported(format!(
                 "JPEG XL encoder: frame {i} is {}×{} {:?} at {} bits, frame 0 is {}×{} {:?} at {} bits — \
@@ -772,11 +907,36 @@ pub fn encode_all(frames: &[Frame], opts: &EncodeOptions) -> Result<Vec<u8>> {
                 first.image.bits_per_sample
             )));
         }
-        let input = encode_input(img)?;
-        inputs.push((input.pixels, ticks[i]));
+        let pixels = if i == 0 {
+            first_input.pixels
+        } else {
+            encode_input(img)?.pixels
+        };
+        let step = steps.get(i);
+        inputs.push(crate::encoder::FrameSource {
+            pixels,
+            duration: ticks[i],
+            placement: step.map(|s| s.placement),
+        });
+        if let Some(c) = step.and_then(|s| s.clear) {
+            let planes = clears.next().expect("one plane set per clearing frame");
+            inputs.push(crate::encoder::FrameSource {
+                pixels: Pixels::Planes {
+                    planes,
+                    width: c.width as usize,
+                },
+                duration: 0,
+                placement: Some(c),
+            });
+        }
     }
     let cs = crate::encoder::encode_frames(&spec, inputs.into_iter())?;
     finish_file(cs, &first.image.metadata, opts)
+}
+
+/// Channels of the codestream an [`EncodeInput`] describes.
+fn spec_channels(input: &EncodeInput<'_>) -> usize {
+    usize::from(!input.grey) * 2 + 1 + usize::from(input.alpha)
 }
 
 /// Parse the committee-draft (2019) `SizeHeader` + `ImageMetadata`

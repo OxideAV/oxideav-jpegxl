@@ -54,3 +54,9 @@ serial_test = "3"
 [[bench]]
 name = "codec"
 harness = false
+
+# Animation timing: full-canvas frames (the default paths) against
+# layered frames (`cargo bench --bench layers -- <size> <frames> <runs>`).
+[[bench]]
+name = "layers"
+harness = false

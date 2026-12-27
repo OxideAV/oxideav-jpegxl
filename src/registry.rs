@@ -8,7 +8,13 @@
 //!   [`make_decoder`] / [`make_encoder`] are the factories. The encoder
 //!   declares the layouts it codes ([`ACCEPTED_PIXEL_FORMATS`]) and the
 //!   [`JxlEncoderOptions`] schema (`quality`, `container`,
-//!   `group_size_shift`); anything else is a typed `Unsupported`.
+//!   `group_size_shift`, `loop_count`, …); anything else is a typed
+//!   `Unsupported`.
+//! * Layers ([`crate::layer`]): with the decoder option
+//!   [`OPTION_LAYERS`] every frame is a layer of the stream's canvas
+//!   carrying a blob of kind [`LAYER_BLOB_KIND`]; the encoder lists
+//!   the kind among its embedded blob kinds and writes a frame that
+//!   carries the blob as a cropped still of the canvas.
 //! * Metadata blobs (`oxideav_core::blob`): the decoder attaches the
 //!   codestream ICC profile and the `Exif` / `xml ` box payloads to the
 //!   first frame as `BlobKind::ICC` / `EXIF` / `XMP`; the encoder reads
@@ -35,6 +41,7 @@ use oxideav_core::{
 use crate::CODEC_ID_STR;
 use crate::error::{JxlError, Result};
 use crate::image::{ColorInfo, ColorRange, JxlImage, JxlPixelFormat, Metadata, Plane, RawFrame};
+use crate::layer::{LAYER_BLOB_KIND, LayerRecord};
 use crate::options::EncodeOptions;
 
 impl From<JxlError> for oxideav_core::Error {
@@ -239,6 +246,18 @@ impl JxlImage {
         let height = params
             .height
             .ok_or_else(|| JxlError::invalid("JPEG XL: CodecParameters.height missing"))?;
+        Self::from_video_frame_sized(frame, params, width, height)
+    }
+
+    /// [`from_video_frame`](Self::from_video_frame) for a frame whose
+    /// planes hold `width × height` rather than the stream's size (a
+    /// layer of the stream's canvas).
+    fn from_video_frame_sized(
+        frame: &VideoFrame,
+        params: &CodecParameters,
+        width: u32,
+        height: u32,
+    ) -> Result<Self> {
         let pix = from_core_pixel_format(params.pixel_format.unwrap_or(PixelFormat::Rgba))?;
         let image_planes = frame.image_planes();
         let want = pix.plane_count();
@@ -293,7 +312,14 @@ pub fn register_codecs(reg: &mut CodecRegistry) {
         .with_lossy(true)
         .with_lossless(true)
         .with_intra_only(true)
-        .with_pixel_formats(ACCEPTED_PIXEL_FORMATS.to_vec());
+        .with_pixel_formats(ACCEPTED_PIXEL_FORMATS.to_vec())
+        // ICC / Exif / XMP, and the layer record of an animation frame.
+        .with_embedded_blob_kinds(vec![
+            BlobKind::ICC,
+            BlobKind::EXIF,
+            BlobKind::XMP,
+            layer_blob_kind(),
+        ]);
     reg.register(
         CodecInfo::new(CodecId::new(CODEC_ID_STR))
             .capabilities(caps)
@@ -317,6 +343,21 @@ pub fn register(ctx: &mut RuntimeContext) {
 }
 
 oxideav_core::register!("jpegxl", register);
+
+/// The blob kind of the layer record ([`LAYER_BLOB_KIND`]).
+pub fn layer_blob_kind() -> BlobKind {
+    BlobKind::from_static(LAYER_BLOB_KIND)
+}
+
+/// Decoder option key turning on the layer mode ([`LAYERS_ON`]).
+pub const OPTION_LAYERS: &str = "layers";
+/// `layers = true` (also `1`): every presented frame comes out as a
+/// layer of the stream's canvas — its planes hold the layer's own
+/// rectangle and a metadata blob of kind [`LAYER_BLOB_KIND`] states
+/// the offset, the size, the blending and the disposal (canvas words
+/// `0`: the canvas is the stream's `width × height`). See
+/// [`crate::layer`]. `false` / `0` or no option: composed canvases.
+pub const LAYERS_ON: &str = "true";
 
 /// Decoder option key selecting how frames are released
 /// ([`PACING_PACKET`]).
@@ -345,11 +386,21 @@ pub fn make_decoder(params: &CodecParameters) -> oxideav_core::Result<Box<dyn De
             )));
         }
     };
+    let layers = match params.options.get(OPTION_LAYERS) {
+        None | Some("false") | Some("0") => false,
+        Some("true") | Some("1") => true,
+        Some(other) => {
+            return Err(oxideav_core::Error::invalid(format!(
+                "jxl decoder: option {OPTION_LAYERS}={other:?} is not \"true\" or \"false\""
+            )));
+        }
+    };
     Ok(Box::new(JxlDecoder {
         codec_id: params.codec_id.clone(),
         pending: None,
         ready: VecDeque::new(),
         paced,
+        layers,
         credits: VecDeque::new(),
         eof: false,
     }))
@@ -366,6 +417,7 @@ pub fn make_decoder(params: &CodecParameters) -> oxideav_core::Result<Box<dyn De
 /// | `distance` | f32 | `0` | lossy target as a distance (`0` = use `quality`) |
 /// | `modular` | bool | `false` | keep lossy requests on the Modular coder |
 /// | `effort` | `fast` / `balanced` / `thorough` | `balanced` | context-modelling effort |
+/// | `loop_count` | u32 | `0` | plays of the animation, `0` = forever; written by the `jpegxl` muxer, which reads the option from its stream parameters |
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct JxlEncoderOptions {
@@ -378,6 +430,12 @@ pub struct JxlEncoderOptions {
     pub modular: bool,
     /// `fast` / `balanced` / `thorough`.
     pub effort: String,
+    /// Plays of the animation, `0` = forever
+    /// (`AnimationHeader.num_loops`). The encoder writes one still per
+    /// picture, so the count is written by the `jpegxl` muxer, which
+    /// reads the same option from its stream parameters — the encoder's
+    /// [`output_params`](Encoder::output_params) carry it there.
+    pub loop_count: u32,
 }
 
 impl PartialEq for JxlEncoderOptions {
@@ -389,6 +447,7 @@ impl PartialEq for JxlEncoderOptions {
             && self.distance.to_bits() == other.distance.to_bits()
             && self.modular == other.modular
             && self.effort == other.effort
+            && self.loop_count == other.loop_count
     }
 }
 
@@ -403,6 +462,7 @@ impl Default for JxlEncoderOptions {
             distance: 0.0,
             modular: false,
             effort: "balanced".into(),
+            loop_count: 0,
         }
     }
 }
@@ -509,6 +569,12 @@ impl CodecOptionsStruct for JxlEncoderOptions {
             default: OptionValue::String(String::new()),
             help: "context-modelling effort: fast / balanced (default) / thorough",
         },
+        OptionField {
+            name: "loop_count",
+            kind: OptionKind::U32,
+            default: OptionValue::U32(0),
+            help: "plays of the animation, 0 = forever (written by the jpegxl muxer from its stream parameters)",
+        },
     ];
 
     fn apply(&mut self, key: &str, value: &OptionValue) -> oxideav_core::Result<()> {
@@ -519,6 +585,7 @@ impl CodecOptionsStruct for JxlEncoderOptions {
             "distance" => self.distance = value.as_f32()?,
             "modular" => self.modular = value.as_bool()?,
             "effort" => self.effort = value.as_str()?.to_string(),
+            "loop_count" => self.loop_count = value.as_u32()?,
             _ => unreachable!("guarded by SCHEMA"),
         }
         Ok(())
@@ -527,7 +594,11 @@ impl CodecOptionsStruct for JxlEncoderOptions {
 
 /// Encoder factory: one still JPEG XL file per frame received (a bare
 /// codestream, or the box file when the frame's / stream's Exif / XMP
-/// blobs need boxes or `container` is set). `params.pixel_format` must
+/// blobs need boxes or `container` is set). A frame carrying a
+/// [`LAYER_BLOB_KIND`] blob is a layer of the `width × height` canvas:
+/// its planes hold the record's own size and it is written as a
+/// cropped frame with the record's blending, its disposal in the frame
+/// name for the muxer ([`crate::encoder::DISPOSE_NAMES`]). `params.pixel_format` must
 /// be one of [`ACCEPTED_PIXEL_FORMATS`] (default `Rgba`) — anything
 /// else is `Unsupported`, never converted. The frame's `pts` is kept on
 /// the packet; an animation is assembled by the `jpegxl` muxer from one
@@ -590,8 +661,41 @@ impl Encoder for JxlEncoder {
                 "jxl encoder: send_frame after flush",
             ));
         }
-        let image = JxlImage::from_video_frame(vf, &self.params)?;
-        let bytes = crate::encode(&image, &self.opts)?;
+        let kind = layer_blob_kind();
+        let blobs = vf.blobs();
+        let bytes = match blobs.iter().find(|b| b.is(&kind)) {
+            None => crate::encode(&JxlImage::from_video_frame(vf, &self.params)?, &self.opts)?,
+            Some(blob) => {
+                // A layer of the stream's canvas: its own rectangle,
+                // written as a cropped frame of a canvas-sized image.
+                let record = LayerRecord::from_bytes(&blob.data).ok_or_else(|| {
+                    oxideav_core::Error::invalid(format!(
+                        "jxl encoder: the {LAYER_BLOB_KIND} blob is not a layer record"
+                    ))
+                })?;
+                let canvas = (
+                    self.params.width.unwrap_or(0),
+                    self.params.height.unwrap_or(0),
+                );
+                if (record.canvas_width != 0 && record.canvas_width != canvas.0)
+                    || (record.canvas_height != 0 && record.canvas_height != canvas.1)
+                {
+                    return Err(oxideav_core::Error::invalid(format!(
+                        "jxl encoder: the layer record's canvas {}x{} is not the stream's {}x{}",
+                        record.canvas_width, record.canvas_height, canvas.0, canvas.1
+                    )));
+                }
+                let image = JxlImage::from_video_frame_sized(
+                    vf,
+                    &self.params,
+                    record.width,
+                    record.height,
+                )?;
+                let frame =
+                    crate::Frame::new(image).with_layer(record.with_canvas(canvas.0, canvas.1));
+                crate::api::encode_layers(std::slice::from_ref(&frame), &self.opts, true)?
+            }
+        };
         let mut pkt = Packet::new(0, TimeBase::new(1, 1), bytes);
         pkt.pts = vf.pts;
         pkt.dts = vf.pts;
@@ -630,6 +734,8 @@ struct JxlDecoder {
     ready: VecDeque<VideoFrame>,
     /// `pacing = packet`: frames are released one per packet.
     paced: bool,
+    /// `layers = true`: frames are layers carrying their record.
+    layers: bool,
     /// Packets received but not yet matched with a frame (paced mode):
     /// each releases one frame and lends it its `pts`.
     credits: VecDeque<Option<i64>>,
@@ -665,15 +771,31 @@ impl Decoder for JxlDecoder {
 
     fn receive_frame(&mut self) -> oxideav_core::Result<Frame> {
         if let Some(pkt) = self.pending.take() {
-            let frames = crate::decode_all(&pkt.data)?;
+            let frames = if self.layers {
+                crate::decode_all_with(
+                    &pkt.data,
+                    &crate::DecodeOptions::default().with_layers(true),
+                )?
+            } else {
+                crate::decode_all(&pkt.data)?
+            };
             // `pts` is applied to the first frame only; later frames of
             // an animation carry `None` (their spacing is the frame
             // header's tick duration, not a stream timebase) unless a
             // pacing packet lends them its own.
             let mut pts = pkt.pts;
             for f in frames {
-                self.ready
-                    .push_back(image_into_video_frame(f.image, pts.take()));
+                let mut vf = image_into_video_frame(f.image, pts.take());
+                if let Some(record) = f.layer {
+                    // The canvas is the stream's size, stated there.
+                    let mut blobs = vf.blobs();
+                    blobs.push(MetadataBlob::new(
+                        layer_blob_kind(),
+                        record.with_canvas(0, 0).to_bytes().to_vec(),
+                    ));
+                    vf.set_blobs(blobs);
+                }
+                self.ready.push_back(vf);
             }
         }
         if self.paced && !self.eof {
