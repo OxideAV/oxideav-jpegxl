@@ -114,9 +114,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   `Rgba64Le`, `Gray8`, `Ya8`, `Gray16Le`, `Ya16Le`) — any other
   `pixel_format` is a typed `Unsupported`, never a silent conversion —
   and the `JxlEncoderOptions` schema: `quality` (`0..=100`, default
-  `100` = lossless), `container` (bool), `group_size_shift` (`0..=3`).
-  The significant-bits side-channel sets the codestream depth
-  (`Rgb48Le` at 12 significant bits is a 12-bit codestream).
+  `100` = lossless), `container` (bool), `group_size_shift` (`0..=3`),
+  `loop_count` (plays, `0` = forever; handed on with the output
+  parameters for the muxer to write). The significant-bits side-channel
+  sets the codestream depth (`Rgb48Le` at 12 significant bits is a
+  12-bit codestream). It lists `icc`, `exif`, `xmp` and `image-layer`
+  in `CodecCapabilities::embedded_blob_kinds`; a frame carrying an
+  `image-layer` blob is a layer of the stream's canvas (see *Layers*).
 * **Metadata blobs** (`oxideav_core::blob`, core 0.1.40): the demuxer
   puts the codestream ICC profile and the `Exif` / `xml ` box payloads
   on the stream's `CodecParameters::blobs` as `BlobKind::ICC` / `EXIF`
@@ -136,7 +140,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   count and `pts` the running sum; because JPEG XL frames are not
   independently decodable, only the first packet carries bytes and the
   rest are zero-length pacing packets. `metadata()` carries
-  `("loop_count", n)` and `("icc" | "exif" | "xmp", "present")` flags.
+  `("loop_count", n)` — `AnimationHeader.num_loops`, the number of
+  plays, `0` = forever — `("background_color", "#000000ff")` for an
+  animation without an alpha channel (see *Layers*) and
+  `("icc" | "exif" | "xmp", "present")` flags.
 * **Muxer** (`demux::open_muxer`, one `jpegxl` video stream): one
   packet is written verbatim; several packets — one still per picture,
   as the registry encoder and the gateway's per-picture re-encode
@@ -146,10 +153,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   `duration` in ticks (else the gap to the next `pts`, else the
   previous duration; the last packet becomes `is_last`), and the TOCs
   and section bytes are copied verbatim; the first packet's metadata
-  boxes are kept. Only this crate's frame shape (plain `kModular`,
-  `kReplace`, no crop / upsampling / restoration filter / TOC
-  permutation, matching geometry, depth and channel set) can be
-  re-timed; anything else is `Unsupported` naming the mismatch.
+  boxes are kept. `num_loops` is the stream option `loop_count`
+  (plays, `0` = forever, the default); `set_metadata` takes
+  `background_color`. Layers are written as cropped, blended frames
+  (see *Layers*). Only this crate's frame shapes (`kModular` or XYB
+  `kVarDCT`, `kReplace` or `kBlend`, no upsampling / TOC permutation,
+  matching canvas, depth and channel set) can be re-timed; anything
+  else is `Unsupported` naming the mismatch.
+* Decoder option `layers`: `true` hands every presented frame out as
+  a layer with its `image-layer` blob instead of the composed canvas
+  (default `false`; see *Layers*).
 * Decoder option `pacing`: `all` (default — every frame of the file
   comes out of the packet that carried it) or `packet` (one frame per
   packet received, the remainder at `flush`; a packet lends its `pts` to
@@ -271,13 +284,15 @@ layouts — the same table in both directions, the output label is what
 ## Options
 
 `DecodeOptions` (`Default`: 1 GiB `max_bytes`, `2^30 − 1` max
-dimension, `2^30` max pixels, `strict = false`, `coalesce = true`):
+dimension, `2^30` max pixels, `strict = false`, `coalesce = true`,
+`layers = false`):
 
 | Field | Meaning |
 |---|---|
 | `max_width`, `max_height`, `max_pixels`, `max_bytes` | checked against the headers **before** any pixel buffer is allocated; `None` = unlimited; a hit is `Error::LimitExceeded`. `max_bytes` bounds the native output size (`width × height × channels × bytes_per_sample`) — the decoder's working set is about four bytes per sample per channel on top |
 | `strict` | reject trailing bytes after the `is_last` frame of a raw codestream (a box file's structure is always validated) |
 | `coalesce` | `decode_all` composes frames onto the canvas per §C.2 and returns only presented frames (`true`), or returns every frame of the array as decoded — frame-rectangle geometry, un-blended, un-oriented, `Frame::x` / `y` offsets, zero-duration layers included (`false`) |
+| `layers` | `decode_all` returns one layer per presented frame, each with a `Frame::layer` record (default `false`; see *Layers*). Takes precedence over `coalesce` |
 | `threads` | worker budget (default `1`): Modular groups, VarDCT groups (entropy decode and reconstruction), the edge-preserving filter, the Gabor-like transform and the XYB → RGB conversion (row bands) run on that many workers; the pixels never depend on it |
 
 `decode` is always the first **presented** frame, §C.2-composed over
@@ -298,14 +313,90 @@ still image that is the finished picture, not the bare first layer.
 | `threads` | worker budget for per-group work; the bytes are the same at every budget |
 | `container` | always write the 18181-2 box file |
 | `group_size_shift` | `group_dim = 128 << shift`, `0..=3` (Modular frames) |
-| `animation` | tick rate and loop count for `encode_all` |
+| `animation` | tick rate and loop count (`AnimationInfo::loops`: plays, `0` = forever) for `encode_all`; without it a 1000 Hz tick and an endless loop |
 | `patches` | the screen-content tools, stills only (default `true`): repeated glyph-like regions coded once, in a reference frame in front of the picture — the file then holds two frames — and, for a lossy request on screen content, the lossless codestream when it is no larger |
 | `lz77` | lossless: let the symbol streams copy earlier symbols where that is smaller (default `true`) |
 
 The registry schema (`registry::JxlEncoderOptions`) carries `quality`
 / `container` / `group_size_shift` / `distance` / `modular` / `effort`
-under the same names; the worker budget comes from the framework's
-`ExecutionContext`.
+under the same names, plus `loop_count`; the worker budget comes from
+the framework's `ExecutionContext`.
+
+## Layers
+
+An animation frame can be a sub-rectangle of the canvas. The layer
+record (`oxideav_jpegxl::layer::LayerRecord`: offset, own size,
+`LayerDispose`, `LayerBlend`) is the `image-layer` record of the
+`oxideav-image` gateway, read and written here without depending on
+it (28 bytes, little-endian: version `1`; disposal `0` unspecified /
+`1` none / `2` background / `3` previous; blending `0` over / `1`
+source; a zero byte; canvas width and height, `0` = the stream's;
+offset x and y as `i32`; the frame's own width and height).
+
+| Where | Reading | Writing |
+|---|---|---|
+| Framework-free | `DecodeOptions::with_layers(true)`: `decode_all_with` returns one `Frame` per presented frame with `Frame::layer` set and `image` holding the layer's own rectangle | `encode_all` writes every `Frame` that has a `layer` as that rectangle; frames without one are whole canvases, written as before |
+| Registry | decoder option `layers = true`: each `VideoFrame` holds the layer's own planes and an `image-layer` blob (canvas words `0`) | a frame with the blob is encoded as a cropped still of the stream's canvas; the muxer assembles the animation |
+| Stream facts | demuxer metadata `loop_count` (plays, `0` = forever), `background_color` | muxer stream option `loop_count`, `set_metadata` key `background_color` |
+
+Default decoding is unchanged: composed canvases, no record.
+
+How the record maps onto frame headers (ISO/IEC 18181-1 Table F.2,
+F.7, F.8):
+
+| Record | Written as | Read from |
+|---|---|---|
+| offset, own size | `have_crop`, signed `x0` / `y0`, `width`, `height` (no crop when the frame is exactly the canvas) | the same fields |
+| `Source` | `kReplace` on colour and alpha | the same |
+| `Over` | `kBlend` on colour and alpha (straight alpha); `kReplace` when the image has no alpha, where the two are the same — such a frame reads back as `Source` | `kBlend` on both with straight alpha |
+| dispose `None` / `Unspecified` | the frame is saved in `Reference[1]`, the next frame blends over it | the next frame blends over the canvas this frame left; `Unspecified` reads back as `None` |
+| dispose `Previous` | the frame is not saved | the next frame blends over the canvas this frame was drawn on |
+| dispose `Background` | the frame is not saved, and a zero-duration `kReplace` frame of background samples over its rectangle follows | that clearing frame, or a whole-canvas frame followed by one drawn on an empty canvas |
+
+The disposal of the last frame is not in the file (nothing follows
+it) and reads back as `None`. On the first frame `Previous` and
+`Background` are the same thing and read back as `Previous` unless a
+clearing frame says `Background`.
+
+**Background.** JPEG XL has no background colour field: the canvas
+starts as zero samples — transparent black with an alpha channel,
+opaque black without one. The demuxer reports `background_color =
+#000000ff` for an animation without alpha and nothing otherwise
+(transparent black is the gateway's default). The muxer accepts the
+key: a colour other than zero samples becomes a zero-duration
+whole-canvas frame in front of the animation, and what a `Background`
+disposal clears to. Such a file plays correctly everywhere, but its
+colour is not a header field and is not reported when it is read
+back.
+
+**What the record cannot hold.** `kAdd`, `kMul` and `kMulAdd`
+blending, premultiplied-alpha `kBlend`, a colour mode that differs
+from the alpha channel's, blending over a saved canvas that none of
+the three disposals reaches (JPEG XL has four reference slots), and
+frames of an image with a non-identity orientation. For such a frame
+the layer mode hands out the composed picture instead — the smallest
+rectangle of it that differs from the picture before, as a `Source`
+layer — so playing the layers always shows the pictures the default
+decode returns (checked on the committed conformance streams).
+
+**Zero-duration frames.** A frame with `duration = 0` that is not the
+last one is not presented: it is a layer of the next presented
+picture. The layer mode keeps one layer per presented frame, so a
+group of such frames comes out as one layer (the changed rectangle of
+its composite), except a clearing frame, which becomes the
+`Background` disposal of the frame before it. `DecodeOptions::
+with_coalesce(false)` still returns every frame of the array as
+decoded, zero-duration ones included, with `Frame::x` / `y`. A still
+(no animation header) with several frames is one composite picture
+and one layer.
+
+**Encoder limits.** Layers are written by the Modular and the VarDCT
+coder alike. Not written: blend modes other than `kReplace` /
+`kBlend`, reference slots other than `Reference[1]`, per-frame names,
+`save_before_ct` references, and layers on a canvas other than the
+animation's single one (`Unsupported`). Offsets and sizes beyond the
+frame-crop field range (`±2^29`) are `Unsupported`. Patches are not
+searched in a layer (its reference slot holds the canvas).
 
 ## Metadata and colour
 

@@ -7,6 +7,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Layers: an animation frame can be read and written as a
+  sub-rectangle of the canvas with its offset, blending and disposal
+  (`oxideav_jpegxl::layer`: `LayerRecord`, `LayerBlend`,
+  `LayerDispose` — the 28-byte `image-layer` record of the
+  `oxideav-image` gateway, without depending on it).
+  - Decoding, opt-in: `DecodeOptions::with_layers(true)` /
+    `Frame::layer`; registry decoder option `layers = true`, each frame
+    then carries an `image-layer` blob and its planes hold the layer's
+    own rectangle. Frames the record model cannot draw (`kAdd`, `kMul`,
+    `kMulAdd`, premultiplied `kBlend`, other reference slots, oriented
+    images) come out as the changed rectangle of the composed picture.
+    Default decoding is unchanged.
+  - Encoding: `encode_all` writes a `Frame` with a `layer` as a cropped
+    frame (`have_crop`, `kReplace` / `kBlend`, `Reference[1]`, a
+    clearing frame for a background disposal), Modular and VarDCT. The
+    registry encoder lists `image-layer` (and `icc` / `exif` / `xmp`)
+    in `CodecCapabilities::embedded_blob_kinds` and encodes a frame
+    carrying the blob as a cropped still; the `jpegxl` muxer assembles
+    them. Frames without a record are written as before.
+- Loop count is written: the `jpegxl` muxer reads the stream option
+  `loop_count` (plays, `0` = forever — `AnimationHeader.num_loops`) and
+  the registry encoder declares the option and hands it on. It was
+  read (`loop_count` demuxer metadata) but always written as `0`.
+- Background: the demuxer reports `background_color = #000000ff` for
+  an animation without an alpha channel; the muxer takes the
+  `background_color` metadata key (`set_metadata`,
+  `carries_metadata_key`) and writes another colour as a frame under
+  the animation.
+- `benches/layers.rs`: full-canvas against layered animation timing
+  and allocations.
+
+### Fixed
+
+- Decoder: `save_before_ct` is read only where Table F.2 of the 2024
+  edition has it (a kReferenceOnly frame, or a whole-image `kReplace`
+  frame that can be referenced). A cropped or blended frame that is
+  saved or has a zero duration was read with one bit too many, which
+  mis-framed its TOC whenever that bit moved the header across a byte
+  boundary.
+- Decoder: a zero-duration frame that names no reference slot is
+  recorded in `Reference[0]`, and grey images compose their frames
+  (crops, blending, references) instead of presenting each frame as
+  decoded.
+
 ## [0.0.16](https://github.com/OxideAV/oxideav-jpegxl/compare/v0.0.15...v0.0.16) - 2026-12-13
 
 ### Other
