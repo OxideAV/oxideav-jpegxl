@@ -22,7 +22,7 @@ categories = ["multimedia::encoding", "multimedia::images"]
 # `default-features = false` and skip the framework dependency tree.
 # Without `registry` the crate exposes the image-crate contract
 # (`probe` / `info` / `decode*` over `JxlImage`) and the depth modules.
-oxideav-core = { version = "0.1", optional = true }
+oxideav-core = { version = "0.3", optional = true }
 # `compcol` (Karpelès Lab's compression collection, the workspace-wide
 # compression dependency) supplies the RFC 7932 Brotli decoder that
 # ISO/IEC 18181-2 §9.7 (`brob` boxes) and §9.11 (the `jbrd` trailing
