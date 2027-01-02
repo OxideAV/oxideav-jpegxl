@@ -211,7 +211,8 @@ uses the same label):
 | recompressed greyscale JPEG | `Gray8` | the luma plane |
 | grey, floating point | `GrayF32Le` | little-endian IEEE binary32; `1.0` is the nominal maximum, nothing is clamped |
 | RGB, floating point | `RgbF32Le` | 12 bytes per pixel |
-| RGB + alpha, floating point | `RgbaF32Le` | 16 bytes per pixel (grey + alpha has no float layout: `Error::Unsupported`) |
+| grey + alpha, floating point | `RgbaF32Le` | grey replicated across R, G and B, followed by alpha |
+| RGB + alpha, floating point | `RgbaF32Le` | 16 bytes per pixel |
 
 * **A losslessly recompressed JPEG decodes to the JPEG's own samples**
   (round 473): a still whose single frame is `kVarDCT + do_YCbCr`

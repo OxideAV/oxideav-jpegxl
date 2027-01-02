@@ -89,8 +89,8 @@ pub struct ImageInfo {
     pub has_xmp: bool,
     /// Declared `bits_per_sample` (integer depth; see `float_sample`).
     pub bits_per_sample: u32,
-    /// Whether samples are declared floating point (not decodable by
-    /// this crate; `decode` returns `Unsupported`).
+    /// Whether the codestream declares floating-point samples. The
+    /// decoder widens these to binary32, including alpha.
     pub float_sample: bool,
     /// Whether the codestream is XYB-encoded.
     pub xyb_encoded: bool,
@@ -1102,10 +1102,12 @@ fn check_limits(
             pixels.saturating_add(cw.saturating_mul(ch).saturating_mul(2))
         }
         None => {
-            let channels =
-                colour_channels(md) as u64 + u64::from(alpha_channel_index(md).is_some());
-            let bps: u64 = crate::sample_store(md).map_or(2, |s| s.bytes()) as u64;
-            pixels.saturating_mul(channels).saturating_mul(bps)
+            let format = PixelFormat::for_layout(
+                colour_channels(md),
+                alpha_channel_index(md).is_some(),
+                crate::sample_store(md).map_or(2, |s| s.bytes()),
+            )?;
+            pixels.saturating_mul(format.bytes_per_pixel() as u64)
         }
     };
     if let Some(mb) = opts.max_bytes
@@ -1144,7 +1146,7 @@ fn check_trailing(opened: &Opened<'_>, prelude: &Prelude) -> Result<()> {
 /// extra channel when the header declares one; other extra channels
 /// (depth, spot colours, selection masks, …) are not carried.
 pub(crate) fn pack_frame(
-    frame: RawFrame,
+    mut frame: RawFrame,
     bytes: usize,
     prelude: &Prelude,
     file: Option<&container::JxlFile<'_>>,
@@ -1180,45 +1182,41 @@ pub(crate) fn pack_frame(
     let alpha_plane = alpha_channel_index(md)
         .map(|k| physical_colour + k)
         .filter(|&i| i < frame.planes.len());
-    let mut chans: Vec<&Plane> = if physical_colour == 3 && n_colour == 1 {
-        vec![&frame.planes[1]]
-    } else {
-        frame.planes[..n_colour].iter().collect()
-    };
-    if let Some(a) = alpha_plane {
-        chans.push(&frame.planes[a]);
-    }
-    for (c, p) in chans.iter().enumerate() {
-        if p.stride != p0.stride || p.data.len() < p0.stride * height {
-            return Err(Error::unsupported(format!(
-                "jxl decoder: channel {c} geometry ({} × {} bytes) differs from channel 0 \
-                 ({} × {height}); sub-sampled extra channels are not packed",
-                p.stride,
-                p.data.len(),
-                p0.stride
-            )));
-        }
-    }
     let format = PixelFormat::for_layout(n_colour, alpha_plane.is_some(), bytes)?;
-    let n = chans.len();
-    let row = width * n * bytes;
-    let mut data = vec![0u8; row * height];
-    for y in 0..height {
-        let dst = &mut data[y * row..(y + 1) * row];
-        for (c, p) in chans.iter().enumerate() {
-            let src = &p.data[y * p0.stride..y * p0.stride + width * bytes];
-            if bytes == 1 {
-                for x in 0..width {
-                    dst[x * n + c] = src[x];
-                }
-            } else {
-                for (x, sample) in src.chunks_exact(bytes).enumerate() {
-                    let o = (x * n + c) * bytes;
-                    dst[o..o + bytes].copy_from_slice(sample);
-                }
+    let grey_plane = usize::from(physical_colour == 3 && n_colour == 1);
+    let plane_bytes = p0.stride * height;
+    let y = &frame.planes[grey_plane];
+    let data = match (n_colour, alpha_plane) {
+        (1, None) => {
+            // The selected grey plane is already tightly packed.
+            if y.stride != p0.stride || y.data.len() < plane_bytes {
+                return Err(Error::unsupported(
+                    "jxl decoder: grey plane geometry differs from channel 0",
+                ));
             }
+            let mut data = frame.planes.swap_remove(grey_plane).data;
+            data.truncate(plane_bytes);
+            data
         }
-    }
+        (1, Some(a)) if bytes == 4 => {
+            // Float grey + alpha shares the registry's RGBA layout.
+            interleave([y, y, y, &frame.planes[a]], p0.stride, height, bytes)?
+        }
+        (1, Some(a)) => interleave([y, &frame.planes[a]], p0.stride, height, bytes)?,
+        (3, None) => interleave(
+            [p0, &frame.planes[1], &frame.planes[2]],
+            p0.stride,
+            height,
+            bytes,
+        )?,
+        (3, Some(a)) => interleave(
+            [p0, &frame.planes[1], &frame.planes[2], &frame.planes[a]],
+            p0.stride,
+            height,
+            bytes,
+        )?,
+        _ => unreachable!("for_layout validated the colour channel count"),
+    };
     let declared = md.bit_depth.bits_per_sample.clamp(1, 16) as u8;
     let bits = match bytes {
         1 => declared.min(8),
@@ -1236,6 +1234,46 @@ pub(crate) fn pack_frame(
         img.metadata = meta;
     }
     Ok(img)
+}
+
+/// Combine tightly packed planes in one pass over the destination. Each
+/// sample is an opaque little-endian word, including float bit patterns.
+fn interleave<const N: usize>(
+    planes: [&Plane; N],
+    stride: usize,
+    height: usize,
+    bytes: usize,
+) -> Result<Vec<u8>> {
+    let plane_bytes = stride * height;
+    for (c, p) in planes.iter().enumerate() {
+        if p.stride != stride || p.data.len() < plane_bytes {
+            return Err(Error::unsupported(format!(
+                "jxl decoder: channel {c} geometry ({} × {} bytes) differs from channel 0 \
+                 ({} × {height}); sub-sampled extra channels are not packed",
+                p.stride,
+                p.data.len(),
+                stride
+            )));
+        }
+    }
+    let len = plane_bytes
+        .checked_mul(N)
+        .ok_or_else(|| Error::limit("packed frame size overflows usize"))?;
+    let mut data = vec![0; len];
+    fn pack<const N: usize, const B: usize>(planes: [&Plane; N], out: &mut [u8]) {
+        let words = planes.map(|p| p.data.as_chunks::<B>().0);
+        let pixels = out.as_chunks_mut::<B>().0.as_chunks_mut::<N>().0;
+        for (i, pixel) in pixels.iter_mut().enumerate() {
+            *pixel = std::array::from_fn(|c| words[c][i]);
+        }
+    }
+    match bytes {
+        1 => pack::<N, 1>(planes, &mut data),
+        2 => pack::<N, 2>(planes, &mut data),
+        4 => pack::<N, 4>(planes, &mut data),
+        _ => unreachable!("for_layout validated the storage width"),
+    }
+    Ok(data)
 }
 
 #[cfg(test)]

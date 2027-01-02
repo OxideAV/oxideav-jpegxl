@@ -177,7 +177,8 @@ impl JxlPixelFormat {
 
     /// The layout for `colour_channels` (1 or 3) colour channels, an
     /// optional alpha channel and a storage width of 1 or 2 bytes
-    /// (integers) or 4 (floats; grey with alpha has no float layout).
+    /// (integers) or 4 (floats). Float grey with alpha expands to RGBA
+    /// so the layout also works across the registry bridge.
     pub(crate) fn for_layout(
         colour_channels: usize,
         alpha: bool,
@@ -194,7 +195,7 @@ impl JxlPixelFormat {
             (3, true, 2) => Self::Rgba64Le,
             (1, false, 4) => Self::GrayF32Le,
             (3, false, 4) => Self::RgbF32Le,
-            (3, true, 4) => Self::RgbaF32Le,
+            (1 | 3, true, 4) => Self::RgbaF32Le,
             _ => {
                 return Err(Error::unsupported(format!(
                     "JPEG XL: no packed layout for {colour_channels} colour channel(s), \

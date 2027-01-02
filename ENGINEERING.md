@@ -1138,8 +1138,7 @@ that floor or under it.
 #### Not yet implemented
 
 - Integer `bps > 16` on Modular frames without a colour transform;
-  high-bit-depth YCbCr Modular frames; a float layout for grey +
-  alpha.
+  high-bit-depth YCbCr Modular frames.
 - Applying an embedded ICC profile's transfer curve to the decoded
   samples (the `grayscale` stream's image output currently uses the
   signalled/default transfer, sRGB, rather than the profile's

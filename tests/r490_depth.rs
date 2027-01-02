@@ -509,3 +509,33 @@ fn delta_palette_matches_the_reference_samples() {
         assert_eq!(u32::from(sample), reference, "sample {i}");
     }
 }
+
+#[test]
+fn float_grey_alpha_expands_to_rgba_and_obeys_the_packed_limit() {
+    use oxideav_jpegxl::{DecodeOptions, decode_all, decode_with};
+    // Our 3 × 2 pattern, encoded losslessly at both depths by a
+    // black-box encoder. Every value is exactly representable in f16.
+    let pixels = [
+        [0.0f32, 0.125],
+        [0.5, 0.25],
+        [1.0, 0.5],
+        [2.0, 1.0],
+        [-0.25, 0.75],
+        [0.875, 0.375],
+    ];
+    let expected: Vec<_> = pixels.into_iter().flat_map(|[y, a]| [y, y, y, a]).collect();
+    for bits in [16, 32] {
+        let bytes = fixture(&format!("float{bits}_grey_alpha.jxl"));
+        let meta = info(&bytes).unwrap();
+        assert!(meta.float_sample && meta.has_alpha);
+        assert_eq!(meta.bits_per_sample, bits);
+        assert_eq!(meta.format, PixelFormat::RgbaF32Le);
+        let opts = DecodeOptions::default().with_max_bytes(96u64);
+        let img = decode_with(&bytes, &opts).unwrap();
+        assert_eq!(img.format, meta.format);
+        assert_eq!(floats_of(&img), expected);
+        assert_eq!(floats_of(&decode_all(&bytes).unwrap()[0].image), expected);
+        assert_eq!(&img.to_rgba8()[12..20], &[255, 255, 255, 255, 0, 0, 0, 191]);
+        assert!(decode_with(&bytes, &opts.with_max_bytes(95u64)).is_err());
+    }
+}
