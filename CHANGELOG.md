@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.20](https://github.com/OxideAV/oxideav-jpegxl/compare/v0.0.19...v0.0.20) - 2027-01-02
+
+### Added
+
+- preserve float grey alpha and pack JPEG XL planes in one pass
+- decode Modular delta palettes and implicit colors at the coded depth
+
+### Fixed
+
+- decode deferred Squeeze planes and progressive AC alpha across JPEG XL groups
+- reconstruct JPEG chroma with staged fixed-point prediction
+
+### Other
+
+- replace obsolete decoder history with the current image API
+
 ## [0.0.19](https://github.com/OxideAV/oxideav-jpegxl/compare/v0.0.18...v0.0.19) - 2027-01-01
 
 ### Other
