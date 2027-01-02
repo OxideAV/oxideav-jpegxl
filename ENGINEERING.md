@@ -988,12 +988,17 @@ noise-ladder streams byte-exact; the r437 `custom_orders_t256_e1`
 **0.55 / 0.46 / 0.76** with clean closure/underrun diagnostics
 (ratchet now 1.0).
 
-The same round found the **CfL tie-rounding erratum**: the integer
-chroma re-correlation `c += round(tile × y × qY / (cf × qC))` is an
-exact rational whose half-way values round TOWARD ZERO (13 tie
-specimens; rounds 448–450 used f64 `round()` — half-away — and
-emitted a silently wrong JPEG, ±1 on one chroma coefficient, on
-every tie). The inversion is now pure i64 arithmetic.
+For JPEG reconstruction the chroma predictor uses 11 fractional bits.
+Truncate the tile factor divided by the colour factor and the luma
+quantizer divided by the chroma quantizer separately, each scaled by
+2048. Multiply the two fixed-point values and round by adding 1024
+before an arithmetic right shift by 11. Apply the same rounding to the
+product with each quantized luma AC coefficient. DC stays unchanged.
+
+The order matters. In `r451_icc` and `r451_prog` the exact ratio gives
+−3.50476 at two positions. Separate fixed-point steps yield −3 at
+both. The regression tests compare the entire reconstructed JPEG with
+its original, including the ICC segments and progressive scans.
 
 Annex A reconstruction now covers, each pinned byte-exact on locally
 generated `cjxl` transcode pairs:
@@ -1141,23 +1146,6 @@ that floor or under it.
 
 #### Not yet implemented
 
-- **A rare self-consistent §C.8.3 chroma mis-parse** (round 451):
-  ~0.03 % of chroma coefficients on some noisy 4:4:4 content decode
-  off by one (14 cells across a 39-stream corpus; ~2 per affected
-  stream) while every closure invariant passes — the decode is a
-  VALID ANS parse that differs from the encoder's, so some
-  context-model input still diverges on a rare block shape. The CfL
-  integer rule itself is CONFIRMED at ~47 000 datapoints (nearest,
-  exact half-way ties toward zero: 413/413 near-half specimens away,
-  163/163 ties toward zero); the mismatching cells are decode-side.
-  Both a sequential and a progressive transcode of the same content
-  deviate identically (the model is stream-independent). Pinned
-  loudly (`cfl_near_half_corner_still_open`) until a reproducer
-  isolates the input.
-- `save_before_ct` pre-CT reference recording in the §C.2 composer.
-- ColorEncoding / ToneMapping fuller decode, preview / animation /
-  intrinsic-size sub-bundles (parsing stops cleanly at the `have_*`
-  flags).
 - Integer `bps > 16` on Modular frames without a colour transform;
   high-bit-depth YCbCr Modular frames; a float layout for grey +
   alpha; delta palette entries (refused, see *Encoding*).

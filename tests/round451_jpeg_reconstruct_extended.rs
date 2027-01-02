@@ -110,12 +110,8 @@ fn progressive_restart_byte_exact() {
     assert_byte_exact("r451_prog_rst.jxl", "r451_prog_rst.jpg");
 }
 
-/// The round-451 CfL tie-rounding erratum, minimal specimen: a 16×16
-/// noisy 4:4:4 transcode whose Cb prediction `tile × y × qY / (cf ×
-/// qC)` lands EXACTLY on a half-way value (840/336 = 2.5). The wire
-/// rounds ties TOWARD ZERO; rounds 448–450 used `f64::round`
-/// (half-away) and reconstructed a silently wrong JPEG (±1 on one
-/// chroma coefficient) that still passed every loudness guard.
+/// The exact rational prediction is 2.5 in one block. The fixed-point
+/// stages recover 2. A single floating-point rounding step gives 3.
 #[test]
 fn cfl_tie_rounding_16x16_byte_exact() {
     assert_byte_exact("r451_noise16.jxl", "r451_noise16.jpg");
@@ -164,29 +160,10 @@ fn greyscale_noise_byte_exact() {
     assert_byte_exact("r451_grey.jxl", "r451_grey.jpg");
 }
 
-/// OPEN CORNER (round 451): a rare self-consistent §C.8.3 chroma
-/// mis-parse — ~0.03 % of chroma coefficients on some noisy 4:4:4
-/// content decode off by one while every ANS closure invariant
-/// passes (a VALID parse differing from the encoder's, so some
-/// context-model input still diverges on a rare block shape). The
-/// CfL integer rule itself is CONFIRMED at ~47 000 datapoints
-/// (nearest; exact half-way ties toward zero). Both a sequential
-/// and a progressive transcode of the same content deviate
-/// identically (the model is stream-independent). These flip to
-/// `assert_byte_exact` when the corner closes.
+/// Both encodings hit the same two AC coefficients near a rounding
+/// boundary. Combining the tile and quantizer ratios loses one unit.
 #[test]
-fn cfl_near_half_corner_still_open() {
-    for (jxl_name, jpg_name) in [
-        ("r451_icc.jxl", "r451_icc.jpg"),
-        ("r451_prog.jxl", "r451_prog.jpg"),
-    ] {
-        let jxl = fixture(jxl_name);
-        let jpg = fixture(jpg_name);
-        let out = reconstruct_jpeg(&jxl).unwrap_or_else(|e| panic!("{jxl_name}: {e:?}"));
-        assert!(
-            out != jpg,
-            "{jxl_name}: the open CfL near-half corner has CLOSED — flip this pin to \
-             assert_byte_exact"
-        );
-    }
+fn chroma_prediction_near_half_reconstructs_exactly() {
+    assert_byte_exact("r451_icc.jxl", "r451_icc.jpg");
+    assert_byte_exact("r451_prog.jxl", "r451_prog.jpg");
 }

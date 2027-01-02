@@ -54,6 +54,71 @@ const ZIGZAG: [usize; 64] = [
     53, 60, 61, 54, 47, 55, 62, 63,
 ];
 
+// Integer prediction for JPEG recompression (ISO/IEC 18181-2 Annex A).
+// Keep 11 fractional bits throughout. The two ratios truncate separately,
+// then each product rounds to nearest with exact ties toward +infinity.
+// Combining the divisions into one rational changes JPEG coefficients
+// even when the exact prediction lies just beyond a half-integer.
+const CFL_ONE: i64 = 1 << 11;
+
+fn cfl_round(product: i64) -> i64 {
+    (product + CFL_ONE / 2) >> 11
+}
+
+fn restore_chroma_ac(
+    chroma: &mut [i32],
+    y: &[i32],
+    width_blocks: usize,
+    factors: &[i32],
+    colour_factor: u32,
+    qy: &[i32],
+    qc: &[i32],
+) -> Result<()> {
+    if factors.iter().all(|&v| v == 0) {
+        return Ok(());
+    }
+    let mut ratios = [0i64; 64];
+    for pos in 1..64 {
+        if !(1..=65535).contains(&qc[pos]) || !(1..=65535).contains(&qy[pos]) {
+            return Err(Error::InvalidData(
+                "JXL JPEG quantizer outside 1..=65535".into(),
+            ));
+        }
+        ratios[pos] = i64::from(qy[pos]) * CFL_ONE / i64::from(qc[pos]);
+    }
+    // Each tile covers at most 8×8 blocks. Build its multipliers once.
+    let tile_cols = width_blocks.div_ceil(8);
+    let height_blocks = y.len() / 64 / width_blocks;
+    let overflow = || Error::InvalidData("JXL JPEG chroma prediction overflow".into());
+    for (tile, &factor) in factors.iter().enumerate() {
+        if factor == 0 {
+            continue;
+        }
+        let scale = i64::from(factor) * CFL_ONE / i64::from(colour_factor);
+        let mut multipliers = [0i32; 64];
+        for pos in 1..64 {
+            let product = scale.checked_mul(ratios[pos]).ok_or_else(overflow)?;
+            let rounded = product.checked_add(CFL_ONE / 2).ok_or_else(overflow)? >> 11;
+            multipliers[pos] = i32::try_from(rounded).map_err(|_| overflow())?;
+        }
+        let x0 = (tile % tile_cols) * 8;
+        let y0 = (tile / tile_cols) * 8;
+        for by in y0..(y0 + 8).min(height_blocks) {
+            for bx in x0..(x0 + 8).min(width_blocks) {
+                let base = (by * width_blocks + bx) * 64;
+                let block = &mut chroma[base..base + 64];
+                let luma = &y[base..base + 64];
+                for pos in 1..64 {
+                    let prediction = cfl_round(i64::from(multipliers[pos]) * i64::from(luma[pos]));
+                    block[pos] = i32::try_from(i64::from(block[pos]) + prediction)
+                        .map_err(|_| overflow())?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Quantized DCT coefficients recovered from a lossless JPEG→JXL
 /// transcode, plus the JPEG quantization tables the codestream carries.
 #[derive(Debug)]
@@ -364,9 +429,8 @@ pub fn decode_transcoded_frame(
         slot0.raw_params[2].clone(),
     ];
 
-    // CfL must be neutral: reconstruction needs the stored quantized
-    // values to BE the JPEG coefficients (chroma-from-luma would fold
-    // luma into the stored chroma residuals).
+    // JPEG transcodes can predict chroma AC from luma with tile factors.
+    // The floating-point base correlations must both be zero.
     let cfl = lf_global.lf_channel_correlation.ok_or_else(|| {
         Error::InvalidData("JXL jpeg_reconstruct: LfChannelCorrelation missing".into())
     })?;
@@ -575,63 +639,16 @@ pub fn decode_transcoded_frame(
         }
     }
 
-    // Integer chroma-from-luma inversion (wire-arbitrated, see the
-    // module notes): the stored X / B AC coefficients are residuals
-    // after the CfL prediction `round(k × y × qY[pos] / q{X,B}[pos])`
-    // with `k = base_correlation + tile / colour_factor` — the raw
-    // integer relation, with NO Listing F.2 quant bias and NO
-    // 0.8^(qm_scale − 2) factor (pinned by the exact tile fit
-    // kX = −48/84 on the minimal edge fixture). DC is excluded: the
-    // LF-side factors are `{x,b}_factor_lf − 128`, required neutral
-    // (128) above.
+    // DC comes from the LF planes and is never re-correlated here.
     if cfl.x_factor_lf != 128 || cfl.b_factor_lf != 128 {
         return Err(Error::Unsupported(
             "JXL jpeg_reconstruct: non-neutral LF chroma-from-luma factors".into(),
         ));
     }
-    // I.6: "This clause is skipped if any channel is subsampled" — no
-    // CfL inversion for 4:2:0 / 4:2:2 frames.
-    let cfl_blocks = if subsampled { 0 } else { fbh };
-    // The prediction round(k × y × qY / qC) with k = tile / cf is an
-    // EXACT rational n / d (n = tile × y × qY, d = cf × qC): compute
-    // it in integers. Wire-arbitrated tie rule (round 451, 13 tie
-    // specimens across seven noisy fixtures): a half-way value
-    // rounds TOWARD ZERO (2.5 → 2, −3.5 → −3) — not half-away (the
-    // rounds-448..450 f64 `round()`, ±1 off on every tie), not
-    // half-even (−3.5 would give −4).
-    // Two-stage integer prediction, wire-arbitrated (round 451, 15
-    // specimens across eight noisy fixtures): first the exact product
-    // t × y × qY divides by qC TRUNCATING TOWARD ZERO (the icc-plasma
-    // specimen separates this from a single rational: −1472 / 5 must
-    // lose its fraction BEFORE the colour_factor division, else the
-    // half-way tie below never forms), then the colour_factor
-    // division rounds to nearest with half-way ties TOWARD ZERO
-    // (2.5 → 2, −3.5 → −3; half-even sends −3.5 to −4, half-away
-    // sends every tie outward).
-    let cfl_predict = |t: i64, dy: i64, qc: i64, cf: i64| -> i32 {
-        let n = t * dy;
-        let d = qc * cf;
-        let q = (2 * n.abs() + d - 1) / (2 * d);
-        (if n < 0 { -q } else { q }) as i32
-    };
-    let cf = cfl.colour_factor as i64;
-    for by in 0..cfl_blocks {
-        for bx in 0..fbw {
-            let tile = (by / 8).min(fth - 1) * ftw + (bx / 8).min(ftw - 1);
-            let tx = x_from_y[tile] as i64;
-            let tb = b_from_y[tile] as i64;
-            let base = (by * fbw + bx) * 64;
-            for pos in 1..64usize {
-                let y = coeffs[1][base + pos];
-                if y == 0 {
-                    continue;
-                }
-                let dy = (y as i64) * (quant[1][pos] as i64);
-                let px = cfl_predict(tx, dy, quant[0][pos] as i64, cf);
-                let pb = cfl_predict(tb, dy, quant[2][pos] as i64, cf);
-                coeffs[0][base + pos] += px;
-                coeffs[2][base + pos] += pb;
-            }
+    if !subsampled {
+        let [cb, y, cr] = &mut coeffs;
+        for (chroma, factors, qc) in [(cb, &x_from_y, &quant[0]), (cr, &b_from_y, &quant[2])] {
+            restore_chroma_ac(chroma, y, fbw, factors, cfl.colour_factor, &quant[1], qc)?;
         }
     }
 
@@ -1966,6 +1983,49 @@ fn encode_refine_ac_block(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jpeg_prediction_rounds_each_fixed_point_stage() {
+        for (tile, luma, qy, qc, expected) in [
+            (-23, 16, 4, 5, -3),
+            (13, 11, 10, 34, 0),
+            (14, 6, 7, 14, 1),
+            (20, -21, 1, 2, -3),
+            (-45, 99, 1, 2, -26),
+        ] {
+            let mut chroma = [0; 64];
+            restore_chroma_ac(
+                &mut chroma,
+                &[luma; 64],
+                1,
+                &[tile],
+                84,
+                &[qy; 64],
+                &[qc; 64],
+            )
+            .unwrap();
+            assert_eq!(chroma[0], 0);
+            assert_eq!(chroma[1], expected);
+        }
+    }
+
+    #[test]
+    fn jpeg_prediction_rejects_invalid_quantizers_and_overflow() {
+        for (tile, qc) in [(1, 0), (1, 65536), (i32::MAX, 1)] {
+            assert!(
+                restore_chroma_ac(
+                    &mut [0; 64],
+                    &[1; 64],
+                    1,
+                    &[tile],
+                    84,
+                    &[65535; 64],
+                    &[qc; 64]
+                )
+                .is_err()
+            );
+        }
+    }
 
     #[test]
     fn zigzag_is_a_permutation() {
