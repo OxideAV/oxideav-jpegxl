@@ -1434,11 +1434,12 @@ fn decode_frame_body(
             let slot = lf_group_slot(lf_group_idx as u64);
             let lg_bytes = section_byte_range(slot)?;
             let mut lg_br = BitReader::new_section(lg_bytes);
-            crate::pass_group::decode_modular_lf_group_into(
+            crate::pass_group::decode_modular_lf_group_with_depth(
                 &mut lg_br,
                 &fh,
                 &mut lf_global,
                 lf_group_idx,
+                metadata.bit_depth.bits_per_sample,
             )?;
         }
     }
@@ -1470,6 +1471,7 @@ fn decode_frame_body(
                         shared,
                         pass_idx,
                         (first + k) as u32,
+                        metadata.bit_depth.bits_per_sample,
                     )
                 });
                 for pixels in decoded {
@@ -1513,10 +1515,11 @@ fn decode_frame_body(
                 ));
             });
         }
-        crate::global_modular::apply_inverse_transforms(
+        crate::global_modular::apply_inverse_with_wp(
             &mut lf_global.global_modular.image,
             &transforms,
             bit_depth,
+            &lf_global.global_modular.wp_header,
         )?;
     }
     let _ = hf_global_slot; // round-10+ VarDCT consumer; for kModular the slot is 0-byte
@@ -3578,8 +3581,17 @@ pub fn decode_vardct_frame_with_refs(
     let (mut frame, pre_ct) = {
         let lf_global_ref = &mut lf_global;
         let mut after_hf = |group: u32, pass: u32, gbr: &mut BitReader<'_>| -> Result<()> {
-            if extra_in_groups {
-                crate::pass_group::decode_modular_group_into(gbr, fh, lf_global_ref, pass, group)?;
+            if extra_in_groups
+                && let Some(pixels) = crate::pass_group::decode_modular_group(
+                    gbr,
+                    fh,
+                    lf_global_ref,
+                    pass,
+                    group,
+                    metadata.bit_depth.bits_per_sample,
+                )?
+            {
+                crate::pass_group::paste_modular_group(&pixels, lf_global_ref)?;
             }
             Ok(())
         };
@@ -3595,10 +3607,11 @@ pub fn decode_vardct_frame_with_refs(
         if extra_in_groups {
             let transforms = lf_global.global_modular.transforms.clone();
             let bit_depth = metadata.bit_depth.bits_per_sample.max(1);
-            crate::global_modular::apply_inverse_transforms(
+            crate::global_modular::apply_inverse_with_wp(
                 &mut lf_global.global_modular.image,
                 &transforms,
                 bit_depth,
+                &lf_global.global_modular.wp_header,
             )?;
         }
         let img = &lf_global.global_modular.image;

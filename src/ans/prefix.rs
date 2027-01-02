@@ -408,6 +408,22 @@ fn read_simple_prefix(br: &mut BitReader<'_>, alphabet_size: u32) -> Result<Pref
     PrefixCode::from_lengths(&code_lengths)
 }
 
+// RFC 7932 section 3.5 gives a single nonzero entry in the length
+// alphabet a zero-bit code. The next bits already belong to the payload.
+fn code_length_alphabet(lengths: &[u32; 18]) -> Result<PrefixCode> {
+    let mut used = lengths.iter().enumerate().filter(|(_, len)| **len != 0);
+    if let Some((symbol, _)) = used.next()
+        && used.next().is_none()
+    {
+        return Ok(PrefixCode {
+            lookup: vec![(symbol as u32, 0)],
+            max_length: 0,
+            alphabet_size: 18,
+        });
+    }
+    PrefixCode::from_lengths(lengths)
+}
+
 /// RFC 7932 §3.5 variable-length code for the 18 code-length-code
 /// lengths. Each entry is `(symbol, code, code_length_in_bits)`.
 ///
@@ -492,7 +508,7 @@ pub fn diagnose_complex_prefix(
     if nonzero_count == 0 {
         return trace;
     }
-    let cl_code = match PrefixCode::from_lengths(&clcl) {
+    let cl_code = match code_length_alphabet(&clcl) {
         Ok(c) => c,
         Err(_) => return trace,
     };
@@ -633,7 +649,7 @@ pub fn read_complex_prefix_traced(
             "JXL prefix (complex): all code-length-code-lengths zero".into(),
         ));
     }
-    let cl_code = PrefixCode::from_lengths(&clcl)?;
+    let cl_code = code_length_alphabet(&clcl)?;
 
     let bits_remaining_cap = br.bits_remaining();
     if (alphabet_size as usize) > bits_remaining_cap.saturating_mul(11) + 18 {
@@ -774,12 +790,8 @@ fn read_complex_prefix(
             "JXL prefix (complex): all code-length-code-lengths zero".into(),
         ));
     }
-    if nonzero_count == 1 && sum_kraft != 32 {
-        // RFC 7932 §3.5 short-circuits when only one non-zero clcl
-        // exists; that symbol's code becomes a 0-bit code.
-    }
     // Build the code-length code itself (alphabet of 18 symbols).
-    let cl_code = PrefixCode::from_lengths(&clcl)?;
+    let cl_code = code_length_alphabet(&clcl)?;
 
     // Bound the alphabet against the input length to refuse insane
     // allocations from a malicious histogram preamble.
@@ -905,6 +917,24 @@ fn read_complex_prefix(
 mod tests {
     use super::*;
     use crate::ans::test_helpers::pack_lsb;
+
+    #[test]
+    fn one_length_symbol_consumes_no_bits_before_the_first_token() {
+        // Complex code, no skipped entries. Only symbol 4 has a length
+        // (3), so the sixteen payload symbols all have four-bit codes.
+        let data = ((2u64 << 8) | (10 << 38)).to_le_bytes();
+        for traced in [false, true] {
+            let mut br = BitReader::new(&data);
+            let prefix = if traced {
+                read_prefix_code_traced(&mut br, 16).unwrap().0
+            } else {
+                read_prefix_code(&mut br, 16).unwrap()
+            };
+            assert_eq!(br.bits_read(), 38);
+            assert_eq!(prefix.decode(&mut br).unwrap(), 5);
+            assert_eq!(br.bits_read(), 42);
+        }
+    }
 
     #[test]
     fn bit_reverse_works() {

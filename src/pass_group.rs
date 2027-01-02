@@ -16,7 +16,7 @@ use crate::error::{Error, Result};
 
 use crate::bitreader::{BitReader, U32Dist};
 use crate::frame_header::FrameHeader;
-use crate::global_modular::{apply_inverse_transforms, apply_transforms_to_channel_layout};
+use crate::global_modular::{apply_inverse_with_wp, apply_transforms_to_channel_layout};
 use crate::lf_global::LfGlobal;
 use crate::modular_fdis::{
     ChannelDesc, MaTreeFdis, ModularImage, TransformInfo, WpHeader, decode_channels_at_stream,
@@ -90,7 +90,7 @@ pub fn decode_modular_group_into(
     pass_index: u32,
     group_index: u32,
 ) -> Result<()> {
-    if let Some(pixels) = decode_modular_group(br, fh, lf_global, pass_index, group_index)? {
+    if let Some(pixels) = decode_modular_group(br, fh, lf_global, pass_index, group_index, 8)? {
         paste_modular_group(&pixels, lf_global)?;
     }
     Ok(())
@@ -123,6 +123,7 @@ pub(crate) fn decode_modular_group(
     lf_global: &LfGlobal,
     pass_index: u32,
     group_index: u32,
+    bit_depth: u32,
 ) -> Result<Option<ModularGroupPixels>> {
     let num_groups = fh.num_groups();
     let num_passes = fh.passes.num_passes;
@@ -281,14 +282,7 @@ pub(crate) fn decode_modular_group(
 
     // Apply per-group inverse transforms LOCALLY before copying back.
     if !transforms.is_empty() {
-        // bit_depth is part of the parent metadata; for the per-group
-        // inverse Palette `nb_deltas == 0` path, bit_depth is unused.
-        // We pass 8 as a safe default — the per-group inverse only
-        // touches per-pixel arithmetic that overflows on >8bpp paths
-        // we don't yet exercise. Round-10+ may thread the actual
-        // bit_depth through.
-        let bit_depth = 8u32;
-        apply_inverse_transforms(&mut group_image, &transforms, bit_depth)?;
+        apply_inverse_with_wp(&mut group_image, &transforms, bit_depth, &wp_header)?;
     }
 
     // After inverse transforms, the channel list should match
@@ -331,6 +325,16 @@ pub fn decode_modular_lf_group_into(
     fh: &FrameHeader,
     lf_global: &mut LfGlobal,
     lf_group_index: u32,
+) -> Result<()> {
+    decode_modular_lf_group_with_depth(br, fh, lf_global, lf_group_index, 8)
+}
+
+pub(crate) fn decode_modular_lf_group_with_depth(
+    br: &mut BitReader<'_>,
+    fh: &FrameHeader,
+    lf_global: &mut LfGlobal,
+    lf_group_index: u32,
+    bit_depth: u32,
 ) -> Result<()> {
     let num_lf_groups = fh.num_lf_groups();
     if lf_group_index as u64 >= num_lf_groups {
@@ -451,8 +455,7 @@ pub fn decode_modular_lf_group_into(
         decode_channels_at_stream(br, &base_descs, &mut tree, &wp_header, stream_index)?;
 
     if !transforms.is_empty() {
-        let bit_depth = 8u32;
-        apply_inverse_transforms(&mut group_image, &transforms, bit_depth)?;
+        apply_inverse_with_wp(&mut group_image, &transforms, bit_depth, &wp_header)?;
     }
 
     if group_image.channels.len() != contributing.len() {

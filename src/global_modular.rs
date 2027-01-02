@@ -28,7 +28,7 @@ use crate::frame_header::{Encoding, FrameHeader};
 use crate::metadata_fdis::{ColourSpace, ImageMetadataFdis};
 use crate::modular_fdis::{
     ChannelDesc, MAX_CHANNELS, MaTreeFdis, ModularImage, SqueezeParam, TransformId, TransformInfo,
-    WpHeader, decode_channels_at_stream, horiz_isqueeze, inverse_palette, inverse_rct,
+    WpHeader, decode_channels_at_stream, horiz_isqueeze, inverse_palette_with_wp, inverse_rct,
     vert_isqueeze,
 };
 
@@ -276,7 +276,7 @@ impl GlobalModular {
         //    after all PassGroups complete (G.4.2 last paragraph).
         let bit_depth = metadata.bit_depth.bits_per_sample.max(1);
         if fully_decoded {
-            apply_inverse_transforms(&mut image, &transforms, bit_depth)?;
+            apply_inverse_with_wp(&mut image, &transforms, bit_depth, &wp_header)?;
         }
 
         // Stash the global tree on the bundle so per-PassGroup decode
@@ -313,6 +313,15 @@ pub fn apply_inverse_transforms(
     transforms: &[TransformInfo],
     bit_depth: u32,
 ) -> Result<()> {
+    apply_inverse_with_wp(image, transforms, bit_depth, &WpHeader::default())
+}
+
+pub(crate) fn apply_inverse_with_wp(
+    image: &mut ModularImage,
+    transforms: &[TransformInfo],
+    bit_depth: u32,
+    wp: &WpHeader,
+) -> Result<()> {
     for t in transforms.iter().rev() {
         match t.tr {
             TransformId::Rct => {
@@ -326,8 +335,8 @@ pub fn apply_inverse_transforms(
                 let nb_colours = t.nb_colours.unwrap_or(0);
                 let nb_deltas = t.nb_deltas.unwrap_or(0);
                 let d_pred = t.d_pred.unwrap_or(0);
-                inverse_palette(
-                    image, begin, num_c, nb_colours, nb_deltas, d_pred, bit_depth,
+                inverse_palette_with_wp(
+                    image, begin, num_c, nb_colours, nb_deltas, d_pred, bit_depth, wp,
                 )?;
             }
             TransformId::Squeeze => {
@@ -567,7 +576,10 @@ pub fn apply_transforms_to_channel_layout(
                 descs.insert(
                     0,
                     ChannelDesc {
-                        width: nb_colours,
+                        // Delta entries are additional columns (H.6.4).
+                        width: nb_colours
+                            .checked_add(t.nb_deltas.unwrap_or(0))
+                            .ok_or_else(|| Error::invalid("palette width overflow"))?,
                         height: num_c as u32,
                         hshift: -1,
                         vshift: -1,

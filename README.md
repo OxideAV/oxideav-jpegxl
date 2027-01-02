@@ -15,7 +15,8 @@ The crate follows the workspace's image-crate API contract
 (`IMAGE_CRATE_API.md`): `probe` / `info` / `decode` / `decode_rgba8` /
 `decode_all` / `encode` / `encode_all` over a packed `JxlImage`, with
 `oxideav-core` optional behind the default-on `registry` feature. The
-decoder covers Modular and VarDCT codestreams; the encoder writes
+decoder reads Modular images with ordinary or delta palettes, as well as
+VarDCT codestreams. The encoder writes
 Modular codestreams when lossless (learned MA trees, palettes) and
 VarDCT codestreams in XYB when lossy, with ICC / Exif / XMP carriage
 and animations.

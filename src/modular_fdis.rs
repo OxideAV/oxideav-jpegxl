@@ -15,21 +15,8 @@
 //! * `H.4` Meta-adaptive context model — properties per Table H.4 +
 //!   tree traversal in [`evaluate_tree`] / [`get_properties`].
 //! * `H.4.2` MA tree decoding — implemented in [`MaTreeFdis::read`].
-//! * `H.5` Self-correcting predictor (predictor 6) — DEFERRED (round 2).
-//! * `H.6` Transformations (RCT / Palette / Squeeze) — `H.6.3` RCT
-//!   parsed + applied (round 1); `H.6.4` Palette + `H.6.2` Squeeze
-//!   parsed but inverse-application errors (round 2 work).
-//!
-//! ## Round 1 (2024-spec) scope
-//!
-//! * `WPHeader` decoded but predictor 6 rejected at decode time —
-//!   simpler predictors cover round-1 fixtures.
-//! * Multi-leaf MA trees evaluated end-to-end (decision-node
-//!   `property[k] > value` traversal per H.4.1). 16 base properties
-//!   from Table H.4 plus per-previous-channel properties.
-//! * Multi-channel decode (Grey 1ch + RGB 3ch).
-//! * RCT inverse applied (H.6.3).
-//! * Palette / Squeeze parsed but error out at inverse — round 2.
+//! * `H.5` Self-correcting prediction with per-stream weights.
+//! * `H.6` Inverse RCT, palette (including deltas) and Squeeze.
 //!
 //! Allocation bound: every `Vec::with_capacity` is sized against either
 //! a per-channel `width * height` pre-validated count or the bit
@@ -1888,7 +1875,10 @@ pub fn decode_channels_at_stream(
 
     // Pre-validate channel sizes.
     for (i, d) in descs.iter().enumerate() {
-        if d.width == 0 || d.height == 0 {
+        // A palette made entirely of implicit colours and deltas has
+        // no table samples. Keep its slot in the prediction tree.
+        let empty_palette = d.width == 0 && d.hshift == -1 && d.vshift == -1;
+        if (d.width == 0 && !empty_palette) || d.height == 0 {
             return Err(Error::InvalidData(format!(
                 "JXL Modular: channel {i} has zero dim ({}x{})",
                 d.width, d.height
@@ -2356,7 +2346,10 @@ fn decode_channels_fast(
         }),
         max_prev: fast.max_prev,
     };
-    for i in 0..chans.len() {
+    for (i, desc) in descs.iter().enumerate() {
+        if desc.width == 0 {
+            continue;
+        }
         crate::modular_enc::try_scan_channel(&mut chans, i, &params, |s| {
             let (ctx, predictor, offset, multiplier) = fast.leaf(s.props);
             let token = decode_uint_in_with_dist(
@@ -2597,36 +2590,9 @@ pub fn inverse_rct(img: &mut ModularImage, begin_c: usize, rct_type: u32) -> Res
     Ok(())
 }
 
-/// Helper for the Palette inverse transform: prediction(x, y, d_pred)
-/// against the *current state* of the indices channel. Uses the same
-/// `predict` code path as the main decode loop. Predictor 6 (WP) is
-/// rejected here — palette delta-prediction with WP is not exercised
-/// by the round-2 small fixtures.
-fn palette_predict_for_inverse(
-    img: &ModularImage,
-    chan_idx: usize,
-    x: i32,
-    y: i32,
-    d_pred: u32,
-) -> Result<i32> {
-    if d_pred == 6 {
-        return Err(Error::Unsupported(
-            "JXL Modular Palette: d_pred=6 (WP) for delta-palette not yet supported".into(),
-        ));
-    }
-    let wp = WpHeader::default();
-    let (v, _, _) = predict(img, chan_idx, x, y, d_pred, &wp, None)?;
-    Ok(v)
-}
-
-/// 2024-spec Annex H.6.4 — Inverse Palette transform.
-///
-/// `begin_c` is the channel index (in the channel list **at time of
-/// inverse**, i.e. AFTER all prior transforms have been applied) at
-/// which the palette indices live. `num_c` original channels are to be
-/// reconstructed; `nb_colours` is the explicit palette size. The meta-
-/// channel containing the palette table is at index 0 and has
-/// dimensions `nb_colours × num_c`.
+/// Invert a Modular palette with the default weighted predictor.
+/// The table has one row per component. Delta columns precede ordinary
+/// colours. A stream-specific weighted predictor is used during decode.
 pub fn inverse_palette(
     img: &mut ModularImage,
     begin_c: usize,
@@ -2636,176 +2602,138 @@ pub fn inverse_palette(
     d_pred: u32,
     bit_depth: u32,
 ) -> Result<()> {
-    let num_c = num_c as usize;
-    let _nb_colours_signed = nb_colours as i32;
-    if num_c == 0 {
-        return Err(Error::InvalidData("JXL Palette: num_c must be >= 1".into()));
-    }
-    if img.channels.is_empty() {
-        return Err(Error::InvalidData(
-            "JXL Palette: no meta-channel for palette".into(),
-        ));
-    }
-    // After channel-list adjustment, indices live at index `begin_c + 1`
-    // (the `+1` is because the meta-channel is at position 0). But the
-    // caller passes `begin_c` referring to the BITSTREAM begin_c, so
-    // the meta channel is at 0 and indices at `begin_c + 1`.
-    let first = begin_c + 1;
-    let last = first + num_c - 1;
-    if last >= img.channels.len() + (num_c - 1) {
-        // We will be inserting copies; check that first is in range.
-        if first >= img.channels.len() {
-            return Err(Error::InvalidData(format!(
-                "JXL Palette: indices channel {first} out of range {}",
-                img.channels.len()
-            )));
-        }
-    }
-    if img.channels.is_empty() {
-        return Err(Error::InvalidData(
-            "JXL Palette: missing meta-channel at index 0".into(),
-        ));
-    }
+    inverse_palette_with_wp(
+        img,
+        begin_c,
+        num_c,
+        nb_colours,
+        nb_deltas,
+        d_pred,
+        bit_depth,
+        &WpHeader::default(),
+    )
+}
 
-    let idx_desc = img.descs[first];
-    let w = idx_desc.width;
-    let h = idx_desc.height;
-    let _ = idx_desc;
+fn implicit_palette(index: i32, columns: i32, c: usize, depth: u32) -> i32 {
+    if c >= 3 {
+        return 0;
+    }
+    if index < 0 {
+        // -1 maps to zero. Subsequent pairs select opposite deltas.
+        let pair = (-(i64::from(index) + 1) % 143) as usize;
+        let v = K_DELTA_PALETTE[pair.div_ceil(2)][c];
+        let delta = if pair & 1 == 0 { -v } else { v };
+        return delta << (depth.clamp(8, 24) - 8);
+    }
+    let code = index - columns;
+    let max = (1i64 << depth.clamp(1, 32)) - 1;
+    if code < 64 {
+        let digit = (code >> (2 * c)) & 3;
+        (i64::from(digit) * max / 4 + (1i64 << (depth.clamp(3, 32) - 3))) as i32
+    } else {
+        let digit = ((code - 64) / [1, 5, 25][c]) % 5;
+        (i64::from(digit) * max / 4) as i32
+    }
+}
 
-    // Delta entries (an index below `nb_deltas`, the implicit negative
-    // ones included) are refused rather than guessed at. This crate's
-    // reading of the H.6.4 listing decodes the one delta-palette
-    // specimen at hand — a stream of a black-box encoder — without
-    // error but to other pixels than the black-box decoder, and that
-    // decoder refuses streams written from the same reading; the
-    // listing does not settle which is right (round 490, see the
-    // README). A wrong picture is worse than no picture.
-    if img.channels[first]
-        .iter()
-        .any(|&index| index < nb_deltas as i32)
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn inverse_palette_with_wp(
+    img: &mut ModularImage,
+    begin_c: usize,
+    num_c: u32,
+    nb_colours: u32,
+    nb_deltas: u32,
+    d_pred: u32,
+    bit_depth: u32,
+    wp: &WpHeader,
+) -> Result<()> {
+    let first = begin_c
+        .checked_add(1)
+        .ok_or_else(|| Error::invalid("palette index overflow"))?;
+    if num_c == 0 || first >= img.channels.len() || img.channels.len() != img.descs.len() {
+        return Err(Error::invalid("invalid palette channels"));
+    }
+    let columns = nb_colours
+        .checked_add(nb_deltas)
+        .filter(|&n| n <= i32::MAX as u32)
+        .ok_or_else(|| Error::invalid("palette width overflow"))?;
+    let table = img.descs[0];
+    if table.width != columns
+        || table.height != num_c
+        || (columns as usize).checked_mul(num_c as usize) != Some(img.channels[0].len())
     {
-        return Err(Error::Unsupported(
-            "jxl decoder: delta palette entries (H.6.4, an index below nb_deltas) are not \
-             decoded — the listing's reading is not arbitrated against a black-box decoder"
-                .into(),
+        return Err(Error::invalid(
+            "palette table dimensions do not match transform",
+        ));
+    }
+    let desc = img.descs[first];
+    let (w, h) = (desc.width, desc.height);
+    let count = img.channels[first].len();
+    if (w as usize).checked_mul(h as usize) != Some(count) {
+        return Err(Error::invalid(
+            "palette index plane dimensions do not match transform",
         ));
     }
 
-    // Insert num_c-1 copies of channel[first] at positions [first+1..=last].
-    for i in (first + 1)..=last {
-        let copy = img.channels[first].clone();
-        let desc = img.descs[first];
-        if i <= img.channels.len() {
-            img.channels.insert(i, copy);
-            img.descs.insert(i, desc);
+    // Move the table and index buffers out. Each restored component
+    // writes its own output once, without cloning the index image.
+    let table = std::mem::take(&mut img.channels[0]);
+    let indices = std::mem::take(&mut img.channels[first]);
+    let weighted = d_pred == 6 && indices.iter().any(|&v| v < nb_deltas as i32);
+    for c in 0..num_c as usize {
+        let chan = first + c;
+        let values = vec![0i32; count];
+        if c == 0 {
+            img.channels[first] = values;
         } else {
-            img.channels.push(copy);
-            img.descs.push(desc);
+            img.channels.insert(chan, values);
+            img.descs.insert(chan, desc);
         }
-    }
-
-    // Reconstruct each channel independently. We need the meta-channel
-    // table at index 0 to remain intact during reconstruction (read
-    // only) and we mutate channels [first..=last].
-    let bitdepth = bit_depth.max(1);
-    let one_shifted = if bitdepth >= 32 {
-        i32::MAX
-    } else {
-        ((1i64 << bitdepth) - 1) as i32
-    };
-    let saturate_div_4 = one_shifted / 4;
-    let small_offset = if bitdepth > 3 {
-        1i32 << (bitdepth - 3)
-    } else {
-        1
-    };
-
-    // Take a snapshot of the meta-channel for read-only use.
-    let palette_table = img.channels[0].clone();
-    let palette_w = img.descs[0].width as i32;
-
-    #[allow(clippy::needless_range_loop)]
-    // c indexes spec equations; iterator form would obscure them.
-    for c in 0..num_c {
-        let chan_index = first + c;
-        // For non-delta entries we read indices directly from the
-        // partially-reconstructed channel BEFORE this iteration's
-        // sample is written; for delta entries we add a prediction
-        // that uses already-decoded NEIGHBOURS (never (x,y) itself).
+        let base = c * columns as usize;
+        let mut state = weighted.then(|| WpState::new(w, h.min(2)));
         for y in 0..h {
+            // Only current-row and previous-row errors are referenced.
+            if y >= 2
+                && let Some(st) = &mut state
+            {
+                st.true_err.copy_within(w as usize.., 0);
+                for errors in &mut st.sub_err {
+                    errors.copy_within(w as usize.., 0);
+                }
+            }
             for x in 0..w {
-                // Read the index from channel[chan_index] BEFORE we
-                // overwrite it.
-                let pos = (y * w + x) as usize;
-                let index = img.channels[chan_index][pos];
-                let is_delta = index < nb_deltas as i32;
-
-                let mut value;
-                if index >= 0 && index < nb_colours as i32 {
-                    // value = channel[0](index, c)
-                    let pidx = index;
-                    let pv = palette_table
-                        .get((c as i32 * palette_w + pidx) as usize)
-                        .copied()
-                        .ok_or_else(|| {
-                            Error::InvalidData(format!(
-                                "JXL Palette: index {pidx} out of palette {palette_w}"
-                            ))
-                        })?;
-                    value = pv;
-                } else if index >= nb_colours as i32 {
-                    // implicit colour from numeric index extrapolation
-                    let mut idx = index - nb_colours as i32;
-                    if idx < 64 {
-                        // value = ((idx >> (2*c)) % 4) * ((1 << bd) - 1) / 4
-                        //       + (1 << max(0, bd - 3))
-                        let v_part = (idx >> (2 * c as i32)).rem_euclid(4);
-                        value = v_part
-                            .wrapping_mul(saturate_div_4)
-                            .wrapping_add(small_offset);
-                    } else {
-                        idx -= 64;
-                        for _ in 0..c {
-                            idx /= 5;
-                        }
-                        let v_part = idx.rem_euclid(5);
-                        value = v_part.wrapping_mul(saturate_div_4);
-                    }
-                } else if c < 3 {
-                    // delta-palette via kDeltaPalette table
-                    let neg_idx = (-index - 1).rem_euclid(143);
-                    let row = ((neg_idx + 1) >> 1) as usize;
-                    let row = row.min(K_DELTA_PALETTE.len().saturating_sub(1));
-                    let mut v = K_DELTA_PALETTE[row][c];
-                    if (neg_idx & 1) == 0 {
-                        v = -v;
-                    }
-                    if bitdepth > 8 {
-                        v <<= bitdepth - 8;
-                    }
-                    value = v;
+                let pos = y as usize * w as usize + x as usize;
+                let index = indices[pos];
+                let delta = index < nb_deltas as i32;
+                let mut v = if (0..columns as i32).contains(&index) {
+                    table[base + index as usize]
                 } else {
-                    value = 0;
+                    implicit_palette(index, columns as i32, c, bit_depth)
+                };
+                if let Some(st) = &mut state {
+                    // Ordinary samples contribute to the error history as well.
+                    let nb = Neighbours::at(img, chan, x as i32, y as i32);
+                    let row = y.min(1);
+                    let (p8, sub, _) = wp_predict(st, &nb, x as i32, row as i32, wp);
+                    if delta {
+                        let bias = WP_ROUND_BIAS.load(std::sync::atomic::Ordering::Relaxed);
+                        v = v.wrapping_add(p8.wrapping_add(bias) >> 3);
+                    }
+                    st.set_true_err(x, row, p8.wrapping_sub(v.wrapping_shl(3)));
+                    for (k, p) in sub.into_iter().enumerate() {
+                        st.set_sub_err(k, x, row, sub_err_for(p, v));
+                    }
+                } else if delta {
+                    let (prediction, _, _) =
+                        predict(img, chan, x as i32, y as i32, d_pred, wp, None)?;
+                    v = v.wrapping_add(prediction);
                 }
-                // Per H.6.4: assign value, then if delta-palette, add
-                // `prediction(x, y, d_pred)` against the already-decoded
-                // neighbours of (x, y) in this channel. Neighbour lookup
-                // never reads (x, y) itself, so the pre-write step is
-                // safe even though `predict` borrows `img` immutably.
-                if is_delta {
-                    let p =
-                        palette_predict_for_inverse(img, chan_index, x as i32, y as i32, d_pred)?;
-                    value = value.wrapping_add(p);
-                }
-                img.channels[chan_index][pos] = value;
+                img.channels[chan][pos] = v;
             }
         }
     }
-
-    // Remove the meta-channel.
     img.channels.remove(0);
     img.descs.remove(0);
-
     Ok(())
 }
 
@@ -3166,6 +3094,116 @@ mod tests {
         assert_eq!(img.channels[0][0], 128);
         assert_eq!(img.channels[1][0], 128);
         assert_eq!(img.channels[2][0], 128);
+    }
+
+    fn palette(width: u32, height: u32, table: Vec<i32>, indices: Vec<i32>) -> ModularImage {
+        ModularImage {
+            channels: vec![table, indices],
+            descs: vec![
+                ChannelDesc {
+                    width,
+                    height,
+                    hshift: -1,
+                    vshift: -1,
+                },
+                ChannelDesc {
+                    width: 4,
+                    height: 3,
+                    hshift: 0,
+                    vshift: 0,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn explicit_deltas_and_both_colour_cubes_share_the_index_space() {
+        // Component 0 uses a delta of -3, followed by one absolute
+        // colour. Negative indices include both signs and a full wrap.
+        let mut image = palette(
+            2,
+            1,
+            vec![-3, 50],
+            vec![1, 0, -2, -3, 4, 5, 68, 70, 1, -145, 0, 0],
+        );
+        inverse_palette(&mut image, 0, 1, 1, 1, 1, 8).unwrap();
+        assert_eq!(
+            image.channels[0],
+            [50, 47, 51, 47, 159, 223, 127, 255, 50, 54, 51, 48]
+        );
+        assert_eq!(implicit_palette(45, 0, 3, 10), 0);
+        assert_eq!(implicit_palette(-2, 0, 3, 10), 0);
+        assert_eq!(implicit_palette(-2, 0, 0, 10), 16);
+        assert_eq!(
+            implicit_palette(i32::MIN, 0, 1, 10),
+            implicit_palette(i32::MIN + 143, 0, 1, 10)
+        );
+    }
+
+    #[test]
+    fn weighted_delta_palette_uses_every_restored_sample_and_the_stream_header() {
+        let mut image = palette(
+            2,
+            1,
+            vec![3, 37],
+            vec![1, 0, -2, 1, 0, 1, 0, -3, 0, 0, 1, 0],
+        );
+        let header = WpHeader {
+            p1: 3,
+            p2: 31,
+            w0: 3,
+            w1: 4,
+            w2: 7,
+            w3: 10,
+            ..WpHeader::default()
+        };
+        let mut want = image.clone();
+        let mut history = WpState::new(4, 3);
+        for y in 0..3 {
+            for x in 0..4 {
+                let k = (y * 4 + x) as usize;
+                let index = want.channels[1][k];
+                let nb = Neighbours::at(&want, 1, x, y);
+                let pred = predict(&want, 1, x, y, 6, &header, Some(&history))
+                    .unwrap()
+                    .0;
+                let v = match index {
+                    1 => 37,
+                    0 => pred + 3,
+                    -2 => pred + 4,
+                    _ => pred - 4,
+                };
+                wp_store_pub(&mut history, &nb, x, y, &header, v);
+                want.channels[1][k] = v;
+            }
+        }
+        inverse_palette_with_wp(&mut image, 0, 1, 1, 1, 6, 8, &header).unwrap();
+        assert_eq!(image.channels[0], want.channels[1]);
+    }
+
+    #[test]
+    fn implicit_palette_with_no_stored_entries() {
+        let mut img = palette(
+            0,
+            1,
+            vec![],
+            vec![0, 1, 2, 3, 64, 65, 66, 67, 68, -2, -3, -1],
+        );
+        inverse_palette(&mut img, 0, 1, 0, 0, 1, 8).unwrap();
+        assert_eq!(
+            img.channels[0],
+            [32, 95, 159, 223, 0, 63, 127, 191, 255, 259, 255, 255]
+        );
+    }
+
+    #[test]
+    fn invalid_palette_geometry_fails_before_expansion() {
+        let mut image = palette(2, 1, vec![1, 2], vec![1; 12]);
+        assert!(inverse_palette(&mut image, 0, 1, 2, 1, 0, 8).is_err());
+        assert!(inverse_palette(&mut image, 0, 1, u32::MAX, 1, 0, 8).is_err());
+        assert!(inverse_palette(&mut image, 1, 1, 2, 0, 0, 8).is_err());
+        image.channels[1].pop();
+        assert!(inverse_palette(&mut image, 0, 1, 2, 0, 0, 8).is_err());
     }
 
     #[test]

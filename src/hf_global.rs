@@ -51,7 +51,7 @@
 use crate::error::{Error, Result};
 
 use crate::bitreader::{BitReader, U32Dist};
-use crate::global_modular::{apply_inverse_transforms, apply_transforms_to_channel_layout};
+use crate::global_modular::{apply_inverse_with_wp, apply_transforms_to_channel_layout};
 use crate::modular_fdis::{
     ChannelDesc, MaTreeFdis, TransformInfo, WpHeader, decode_channels_at_stream,
 };
@@ -414,7 +414,7 @@ fn read_one_dequant_matrix(
                 // The RAW params are quantization factors; the modular
                 // bit_depth argument only affects paths these tiny
                 // integer images do not exercise.
-                apply_inverse_transforms(&mut img, &transforms, 8)?;
+                apply_inverse_with_wp(&mut img, &transforms, 8, &wp_header)?;
             }
             if img.channels.len() != 3 {
                 return Err(Error::InvalidData(format!(

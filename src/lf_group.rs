@@ -101,7 +101,7 @@ use crate::error::{Error, Result};
 
 use crate::bitreader::{BitReader, U32Dist};
 use crate::frame_header::{Encoding, FrameHeader};
-use crate::global_modular::{apply_inverse_transforms, apply_transforms_to_channel_layout};
+use crate::global_modular::{apply_inverse_with_wp, apply_transforms_to_channel_layout};
 use crate::lf_global::LfGlobal;
 use crate::metadata_fdis::ImageMetadataFdis;
 use crate::modular_fdis::{
@@ -513,7 +513,7 @@ impl HfMetadata {
             // whatever shape `decode_channels_at_stream` produced and
             // let `apply_inverse_transforms` undo the layout.
             let bit_depth = metadata.bit_depth.bits_per_sample.max(1);
-            apply_inverse_transforms(&mut img, &transforms, bit_depth)?;
+            apply_inverse_with_wp(&mut img, &transforms, bit_depth, &wp_header)?;
         }
 
         // Verify the recovered shape matches the four-channel HfMetadata

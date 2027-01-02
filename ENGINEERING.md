@@ -351,21 +351,12 @@ See the [input layout table](README.md#encoding) for the layouts accepted by the
   that only nearly repeat, splines, noise, upsampling, crops,
   previews, extra channels beyond one alpha, float samples,
   `bits_per_sample > 16`.
-* **Delta palettes are not written, and refused on decode.** An
-  encoder for H.6.4 delta entries was built this round and withdrawn:
-  a black-box decoder refuses every stream with `nb_deltas ≥ 1` and a
-  non-zero palette entry that this crate's reading of the listing
-  produces, and that reading decodes a delta-palette stream of a
-  black-box encoder (`nb_colours = 64`, `nb_deltas = 9`,
-  `d_pred = 13`) without error but to other pixels than the
-  black-box decoder (71 501 of 72 000 samples). The listing as
-  printed does not settle which reading is right and no staged stream
-  exercises it, so the decoder now answers a stream that uses a delta
-  entry (an index below `nb_deltas`, the implicit negative ones
-  included) with `Error::Unsupported` instead of a picture known to
-  be wrong; the specimen and the black-box decoder's output are
-  committed (`tests/fixtures/delta_palette_black_box*`) for the day
-  the reading is settled. Plain palettes are unaffected.
+* The decoder supports explicit and implicit delta palettes. The table
+  width is the sum of the colour and delta counts. Both implicit colour
+  grids start after the combined table. Weighted prediction uses the
+  transform's header and updates its history even for absolute colours.
+  The regression in `tests/r490_depth.rs` checks every sample of an
+  image with nine deltas, 64 colours and predictor 13.
 
 ## Format specifics
 
@@ -1148,7 +1139,7 @@ that floor or under it.
 
 - Integer `bps > 16` on Modular frames without a colour transform;
   high-bit-depth YCbCr Modular frames; a float layout for grey +
-  alpha; delta palette entries (refused, see *Encoding*).
+  alpha.
 - Applying an embedded ICC profile's transfer curve to the decoded
   samples (the `grayscale` stream's image output currently uses the
   signalled/default transfer, sRGB, rather than the profile's
@@ -1171,7 +1162,7 @@ that floor or under it.
   needs.
 - On the encoder: custom dequantisation matrices / coefficient orders
   / block-context maps, progressive passes, noise synthesis, VarDCT
-  for non-sRGB input, delta palettes, Squeeze, LZ77, extra
+  for non-sRGB input, delta palettes, Squeeze, extra
   channels beyond one alpha, float samples.
 
 Unsupported inputs surface as `Error::Unsupported` rather than a silent
