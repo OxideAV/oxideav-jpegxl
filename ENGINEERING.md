@@ -1157,8 +1157,9 @@ that floor or under it.
   `save_before_ct` reference recording — refuse precisely instead of
   decoding (no encoder is known to write them; the XYB-domain
   pipeline would be wrong for them).
-- The LfFrame (`lf_level > 0`) dimension scaling `progressive-dc`
-  needs.
+- Progressive DC requires scaled LF frames and reuse of their decoded
+  coefficients. Progressive AC already supports full-size integer extras
+  across LF and pass groups.
 - On the encoder: custom dequantisation matrices / coefficient orders
   / block-context maps, progressive passes, noise synthesis, VarDCT
   for non-sRGB input, delta palettes, Squeeze, extra

@@ -539,3 +539,56 @@ fn float_grey_alpha_expands_to_rgba_and_obeys_the_packed_limit() {
         assert!(decode_with(&bytes, &opts.with_max_bytes(95u64)).is_err());
     }
 }
+
+#[test]
+fn squeeze_residuals_after_a_large_channel_reach_the_pass_groups() {
+    // A repeating grey ramp, encoded with cjxl -m 1 -d 1 -e 6. The
+    // reduced residuals after the first 513-wide plane still need decoding.
+    let img = decode(&fixture("squeeze_stripes_513.jxl")).unwrap();
+    assert_eq!(
+        (img.width, img.height, img.format),
+        (513, 81, PixelFormat::Gray8)
+    );
+    for (i, &sample) in img.as_bytes().unwrap().iter().enumerate() {
+        let expected = ((i % 513) % 11 * 21) as u8;
+        assert!(
+            sample.abs_diff(expected) <= 4,
+            "sample {i}: {sample} vs {expected}"
+        );
+    }
+}
+
+#[test]
+fn progressive_ac_assembles_alpha_across_lf_and_pass_groups() {
+    // Solid RGB with our alpha ramp. cjxl --qprogressive_ac -d 1 -e 6
+    // splits the alpha data across two LF groups and multiple passes.
+    let img = decode(&fixture("alpha_2049_progressive_ac.jxl")).unwrap();
+    assert_eq!(
+        (img.width, img.height, img.format),
+        (2049, 33, PixelFormat::Rgba)
+    );
+    for (i, p) in img
+        .as_bytes()
+        .unwrap()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .enumerate()
+    {
+        let (x, y) = (i % 2049, i / 2049);
+        assert_eq!(p[3], ((64 + 2 * x + 3 * y) % 128 + 96) as u8, "({x}, {y})");
+        for (&sample, expected) in p.iter().zip([32, 104, 195]) {
+            assert!(sample.abs_diff(expected) <= 3, "({x}, {y})");
+        }
+    }
+}
+
+#[test]
+fn progressive_dc_reports_the_required_reference() {
+    // Flat 33 × 19 grey encoded with cjxl --progressive_dc=1.
+    let err = decode(&fixture("grey_progressive_dc.jxl")).unwrap_err();
+    assert!(
+        matches!(err, oxideav_jpegxl::Error::Unsupported(ref s) if s.contains("progressive DC")),
+        "{err}"
+    );
+}

@@ -153,14 +153,10 @@ pub(crate) fn decode_modular_group(
     // image have data in this PassGroup. Per G.4.2: a channel
     // contributes when:
     //   * it is NOT a meta-channel,
-    //   * its dimensions exceed group_dim (i.e. it wasn't decoded
-    //     entirely inside GlobalModular),
+    //   * it follows the prefix decoded in GlobalModular,
     //   * hshift < 3 OR vshift < 3 (otherwise it's an LfGroup channel),
     //   * minshift <= min(hshift, vshift) < maxshift,
     //   * it has not already been decoded in a previous pass.
-    let descs_full = lf_global.global_modular.image.descs.clone();
-    let nb_meta = lf_global.global_modular.nb_meta_channels;
-
     // For each contributing channel, compute the per-group channel
     // descriptor: dims = (rect.width >> hshift, rect.height >> vshift)
     // — actually right-shifted offsets per the spec, dims taken at the
@@ -168,14 +164,7 @@ pub(crate) fn decode_modular_group(
     // offsets are right-shifted by hshift (for x and width) and vshift
     // (for y and height)".
     let mut contributing: Vec<PerGroupChannel> = Vec::new();
-    for (full_idx, d) in descs_full.iter().enumerate() {
-        if full_idx < nb_meta {
-            continue;
-        }
-        // Channel was fully decoded in GlobalModular — skip.
-        if d.width <= group_dim && d.height <= group_dim {
-            continue;
-        }
+    for (full_idx, d) in lf_global.global_modular.deferred_channels(group_dim) {
         // LfGroup channel — skip.
         if d.hshift >= 3 && d.vshift >= 3 {
             continue;
@@ -336,6 +325,19 @@ pub(crate) fn decode_modular_lf_group_with_depth(
     lf_group_index: u32,
     bit_depth: u32,
 ) -> Result<()> {
+    if let Some(pixels) = decode_modular_lf_group(br, fh, lf_global, lf_group_index, bit_depth)? {
+        paste_modular_group(&pixels, lf_global)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn decode_modular_lf_group(
+    br: &mut BitReader<'_>,
+    fh: &FrameHeader,
+    lf_global: &LfGlobal,
+    lf_group_index: u32,
+    bit_depth: u32,
+) -> Result<Option<ModularGroupPixels>> {
     let num_lf_groups = fh.num_lf_groups();
     if lf_group_index as u64 >= num_lf_groups {
         return Err(Error::InvalidData(format!(
@@ -350,18 +352,8 @@ pub(crate) fn decode_modular_lf_group_with_depth(
     let x_origin = grid_x * lf_dim;
     let y_origin = grid_y * lf_dim;
 
-    let descs_full = lf_global.global_modular.image.descs.clone();
-    let nb_meta = lf_global.global_modular.nb_meta_channels;
-
     let mut contributing: Vec<PerGroupChannel> = Vec::new();
-    for (full_idx, d) in descs_full.iter().enumerate() {
-        if full_idx < nb_meta {
-            continue;
-        }
-        // Channel was fully decoded in GlobalModular — skip.
-        if d.width <= group_dim && d.height <= group_dim {
-            continue;
-        }
+    for (full_idx, d) in lf_global.global_modular.deferred_channels(group_dim) {
         // §C.5.2 criterion: hshift AND vshift both >= 3.
         if !(d.hshift >= 3 && d.vshift >= 3) {
             continue;
@@ -401,7 +393,7 @@ pub(crate) fn decode_modular_lf_group_with_depth(
     }
 
     if contributing.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
 
     // Inner ModularHeader (Table H.1) — same wire layout as the
@@ -466,8 +458,10 @@ pub(crate) fn decode_modular_lf_group_with_depth(
         )));
     }
 
-    copy_group_into_parent(&group_image, contributing.as_slice(), lf_global)?;
-    Ok(())
+    Ok(Some(ModularGroupPixels {
+        image: group_image,
+        contributing,
+    }))
 }
 
 /// Helper bound to the per-group `PerGroupChannel` list in

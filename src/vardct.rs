@@ -1,41 +1,7 @@
-//! VarDCT decode path — ISO/IEC 18181-1:2024 Annex I.
-//!
-//! Round-8 lands the **scaffold**: structural recognition of a
-//! VarDCT-encoded codestream + fixed-size DCT-II / IDCT primitives
-//! for the smallest block size (8x8). End-to-end pixel decode is
-//! deferred to round-9+.
-//!
-//! ## Annex I overview
-//!
-//! VarDCT splits a frame into 8x8 (or larger) blocks. Each colour
-//! channel is partitioned into:
-//!
-//! * **LF coefficients** — one DC + low-frequency coefficient per
-//!   block, decoded via a separate modular sub-bitstream that lives
-//!   inside the LfGroup section (G.2.2). Round 8 doesn't decode LF.
-//! * **HF coefficients** — the remaining 63 (for 8x8) high-frequency
-//!   AC coefficients per block, decoded via a clustered ANS stream
-//!   inside each PassGroup (G.4.3). Round 8 doesn't decode HF.
-//!
-//! After both subbands are decoded:
-//!
-//! 1. Dequantise (multiply by per-channel + per-block-size + per-position
-//!    weights from the Quantizer / HfBlockContext / LfChannelCorrelation
-//!    headers in LfGlobal).
-//! 2. Inverse-DCT each block (variable size: 8x8, 8x16, 16x8, 16x16,
-//!    32x32, 64x64, plus DCT4/8 + DCT4x8 + DCT8x4 + IDENTITY + AFV
-//!    transforms — Annex I.4).
-//! 3. Apply Chroma-from-Luma (LfChannelCorrelation) — round-9+.
-//! 4. Apply Gaborish smoothing (RestorationFilter.gab_*) —
-//!    round-9+.
-//! 5. Apply EPF / loop-filter (RestorationFilter.epf_*) — round-9+.
-//! 6. Convert from XYB / YCbCr to the output colour space.
-//!
-//! Round 8's contribution: recognition + IDCT-8x8 primitive +
-//! placeholder VideoFrame output (all-zeros) so a VarDCT fixture
-//! goes through `decode_one_frame` without `Error::Unsupported`.
-//! This unblocks downstream callers that probe the codestream
-//! signature and only error if pixel data is asked for.
+//! VarDCT geometry checks, IDCT helpers and placement of low-frequency
+//! samples in variable-size transform blocks. The frame decoder combines
+//! LF groups with the high-frequency coefficients from each pass before
+//! restoration filtering and colour conversion.
 
 use crate::error::Error;
 
@@ -109,18 +75,9 @@ pub struct VarDctScaffold {
     pub num_colour_channels: usize,
 }
 
-/// Recognise an FDIS / 2024-spec VarDCT codestream's structural
-/// metadata. Returns `Ok(VarDctScaffold)` when the FrameHeader
-/// indicates `encoding == kVarDCT` and all other fields fall in the
-/// round-8 envelope; returns `Err(Unsupported)` for anything outside
-/// that envelope.
-///
-/// Round-8 envelope:
-/// * Single LF group (`num_lf_groups == 1`).
-/// * Single pass (`num_passes == 1`).
-/// * No animation, no preview, no extra channels.
-///
-/// This routine performs **no pixel decode** — see crate docs.
+/// Read the frame geometry and validate VarDCT channel layouts without
+/// decoding pixels. Full-size integer extras use Modular coding in the
+/// global section or in the pass selected by the channel shift range.
 pub fn recognise_vardct_codestream(
     fh: &FrameHeader,
     metadata: &ImageMetadataFdis,
@@ -151,11 +108,6 @@ pub fn recognise_vardct_codestream(
         if fh.ec_upsampling.iter().any(|&u| u != 1) {
             return Err(Error::Unsupported(
                 "jxl VarDCT decoder: upsampled extra channels".into(),
-            ));
-        }
-        if fh.passes.num_passes != 1 {
-            return Err(Error::Unsupported(
-                "jxl VarDCT decoder: extra channels on a multi-pass frame".into(),
             ));
         }
     }

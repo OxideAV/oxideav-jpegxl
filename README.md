@@ -16,7 +16,9 @@ The crate follows the workspace's image-crate API contract
 `decode_all` / `encode` / `encode_all` over a packed `JxlImage`, with
 `oxideav-core` optional behind the default-on `registry` feature. The
 decoder reads Modular images with ordinary or delta palettes, as well as
-VarDCT codestreams. The encoder writes
+VarDCT codestreams. Progressive AC supports full-resolution integer
+alpha, including across multiple groups. Progressive DC still requires
+a scaled LF reference and returns `Error::Unsupported`. The encoder writes
 Modular codestreams when lossless (learned MA trees, palettes) and
 VarDCT codestreams in XYB when lossy, with ICC / Exif / XMP carriage
 and animations.

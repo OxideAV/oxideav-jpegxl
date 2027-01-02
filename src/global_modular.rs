@@ -65,7 +65,30 @@ pub struct GlobalModular {
     pub global_tree: Option<MaTreeFdis>,
 }
 
+/// G.1.3 decodes a prefix. After the first oversized image channel all
+/// remaining channels belong to groups, even if a later Squeeze residual
+/// is small enough to fit on its own.
+fn global_prefix(descs: &[ChannelDesc], meta: usize, dim: u32) -> usize {
+    descs
+        .iter()
+        .enumerate()
+        .position(|(i, d)| i >= meta && (d.width > dim || d.height > dim))
+        .unwrap_or(descs.len())
+}
+
 impl GlobalModular {
+    pub(crate) fn deferred_channels(
+        &self,
+        dim: u32,
+    ) -> impl Iterator<Item = (usize, &ChannelDesc)> {
+        let descs = &self.image.descs;
+        let first = if self.fully_decoded {
+            descs.len()
+        } else {
+            global_prefix(descs, self.nb_meta_channels, dim)
+        };
+        descs.iter().enumerate().skip(first)
+    }
     /// Decode the GlobalModular section per ISO/IEC 18181-1:2024 G.1.3.
     ///
     /// Per the spec's last paragraph: only the first `nb_meta_channels`
@@ -185,29 +208,9 @@ impl GlobalModular {
             .take_while(|d| d.hshift == -1 && d.vshift == -1)
             .count();
 
-        // 5. G.1.3 last paragraph — decode only the first
-        //    `nb_meta_channels` channels and any further channel whose
-        //    `width <= group_dim AND height <= group_dim`. Any further
-        //    channel that exceeds group_dim stops the GlobalModular
-        //    channel-decode loop and is deferred to per-PassGroup
-        //    decode (G.4.2).
-        let group_dim = fh.group_dim();
-        let mut decoded_descs: Vec<ChannelDesc> = Vec::with_capacity(descs.len());
-        let mut deferred_indices: Vec<usize> = Vec::new();
-        let mut stop = false;
-        for (idx, d) in descs.iter().enumerate() {
-            if idx < nb_meta_channels {
-                decoded_descs.push(*d);
-                continue;
-            }
-            if !stop && d.width <= group_dim && d.height <= group_dim {
-                decoded_descs.push(*d);
-            } else {
-                stop = true;
-                deferred_indices.push(idx);
-            }
-        }
-        let fully_decoded = deferred_indices.is_empty();
+        let count = global_prefix(&descs, nb_meta_channels, fh.group_dim());
+        let decoded_descs = &descs[..count];
+        let fully_decoded = count == descs.len();
 
         // 5b. MA tree + per-context distributions are emitted in the
         //     bitstream AFTER the ModularHeader transforms list AND only
@@ -243,28 +246,18 @@ impl GlobalModular {
         //    fill in afterwards).
         let partial_image = decode_channels_at_stream(
             br,
-            &decoded_descs,
+            decoded_descs,
             &mut tree,
             &wp_header,
             0, // GlobalModular: stream_index = 0.
         )?;
 
-        // Reassemble into a full ModularImage with deferred channels as
-        // zero buffers (will be filled by per-PassGroup decode in
-        // G.4.2). decoded_descs ordering matches descs[0..decoded_count].
-        let mut full_channels: Vec<Vec<i32>> = Vec::with_capacity(descs.len());
-        let mut iter_decoded = partial_image.channels.into_iter();
-        for (idx, d) in descs.iter().enumerate() {
-            if deferred_indices.contains(&idx) {
-                let n = (d.width as usize).saturating_mul(d.height as usize);
-                full_channels.push(vec![0i32; n]);
-            } else {
-                full_channels.push(iter_decoded.next().ok_or_else(|| {
-                    Error::InvalidData(
-                        "JXL GlobalModular: decoded-channel iter exhausted prematurely".into(),
-                    )
-                })?);
-            }
+        // Groups will fill the remaining planes before the inverse transforms.
+        let mut full_channels = partial_image.channels;
+        full_channels.reserve(descs.len() - count);
+        for d in &descs[count..] {
+            let n = (d.width as usize).saturating_mul(d.height as usize);
+            full_channels.push(vec![0i32; n]);
         }
         let mut image = ModularImage {
             channels: full_channels,

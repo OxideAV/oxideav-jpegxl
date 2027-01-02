@@ -1137,6 +1137,13 @@ fn decode_frame_body(
     //     reader position is committed back into `br`.
     let (fh, toc) = read_frame_header_and_toc(br, &fh_params, codestream)?;
 
+    if fh.frame_type == crate::frame_header::FrameType::LfFrame {
+        return Err(Error::Unsupported(format!(
+            "JPEG XL progressive DC (LF level {}) requires a scaled reference frame",
+            fh.lf_level
+        )));
+    }
+
     // Compute the framing metadata up front: `br` is positioned at the
     // first section (byte-aligned) and the per-section decode below only
     // reads through sliced sub-readers, never advancing `br` further.
@@ -3258,7 +3265,7 @@ pub fn decode_vardct_frame_with_refs(
         // reader, no byte-aligned slicing between sections.
         let lf_global_bytes = section_byte_range(lf_global_slot)?;
         let mut shared_br = BitReader::new_section(lf_global_bytes);
-        let lf_global = LfGlobal::read(&mut shared_br, fh, metadata)?;
+        let mut lf_global = LfGlobal::read(&mut shared_br, fh, metadata)?;
         let _quantizer = lf_global
             .quantizer
             .ok_or_else(|| Error::InvalidData("JXL VarDCT round 13: Quantizer missing".into()))?;
@@ -3269,7 +3276,8 @@ pub fn decode_vardct_frame_with_refs(
             Error::InvalidData("JXL VarDCT round 13: LfChannelCorrelation missing".into())
         })?;
 
-        let lf_group = crate::lf_group::LfGroup::read(&mut shared_br, fh, &lf_global, metadata, 0)?;
+        let lf_group =
+            crate::lf_group::LfGroup::read_into(&mut shared_br, fh, &mut lf_global, metadata, 0)?;
 
         // §C.7: the HfGlobal TOC slot is three contiguous pieces on the
         // same bit cursor — HfGlobal (§I.2.4 + §I.2.6) → HfPass sequence
@@ -3303,7 +3311,7 @@ pub fn decode_vardct_frame_with_refs(
         // range and read against a fresh BitReader.
         let lf_global_bytes = section_byte_range(lf_global_slot)?;
         let mut lf_br = BitReader::new_section(lf_global_bytes);
-        let lf_global = LfGlobal::read(&mut lf_br, fh, metadata)?;
+        let mut lf_global = LfGlobal::read(&mut lf_br, fh, metadata)?;
         let _quantizer = lf_global
             .quantizer
             .ok_or_else(|| Error::InvalidData("JXL VarDCT round 13: Quantizer missing".into()))?;
@@ -3319,8 +3327,12 @@ pub fn decode_vardct_frame_with_refs(
         for lg in 0..num_lf_groups {
             let lf_group_bytes = section_byte_range(lf_group_slot(lg))?;
             let mut lg_br = BitReader::new_section(lf_group_bytes);
-            lf_groups.push(crate::lf_group::LfGroup::read(
-                &mut lg_br, fh, &lf_global, metadata, lg as u32,
+            lf_groups.push(crate::lf_group::LfGroup::read_into(
+                &mut lg_br,
+                fh,
+                &mut lf_global,
+                metadata,
+                lg as u32,
             )?);
         }
 

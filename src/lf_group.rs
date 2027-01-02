@@ -18,10 +18,9 @@
 //! * Stores the decoded `lf_quant` array on the [`LfCoefficients`]
 //!   struct for round-12 dequantisation.
 //!
-//! [`LfGroup::read`] composes the LfCoefficients sub-bitstream with the
-//! ModularLfGroup sub-bitstream (G.2.3) — for now ModularLfGroup is
-//! decoded only as far as the empty-channel-list case (no GlobalModular
-//! channel had `hshift, vshift` both ≥ 3).
+//! [`LfGroup::read`] reads LF coefficients, any low-resolution Modular
+//! channel data and HF metadata on a single bit cursor. The frame decoder
+//! also copies the Modular data to the corresponding image planes.
 //!
 //! ## Round 12 — HfMetadata (FDIS C.5.4)
 //!
@@ -575,21 +574,8 @@ fn ceil_log2_u64(n: u64) -> u32 {
 }
 
 impl LfGroup {
-    /// Decode the LfGroup bundle at index `lf_group_index` per Table
-    /// G.3. Round 11 wires LfCoefficients (G.2.2) end-to-end; the
-    /// ModularLfGroup branch and HfMetadata are round-12+ work.
-    ///
-    /// `br` is positioned at the start of the LfGroup TOC slot.
-    /// `lf_global` carries the global MA tree (if any) and the
-    /// partially-decoded GlobalModular image (used by ModularLfGroup
-    /// in round 12).
-    ///
-    /// Round-11 envelope:
-    /// * `encoding == kVarDCT` (caller-checked).
-    /// * `frame_header.flags & kUseLfFrame == 0` (LF coefficient bundle
-    ///   is present, per C.5.3 first sentence).
-    /// * The GlobalModular image has no channel with `hshift, vshift`
-    ///   both ≥ 3 — i.e. the ModularLfGroup section is empty.
+    /// Parse a group, consuming any Modular data without updating the
+    /// caller's image. Use `read_into` to keep the extra-channel pixels.
     pub fn read(
         br: &mut BitReader<'_>,
         fh: &FrameHeader,
@@ -597,6 +583,31 @@ impl LfGroup {
         metadata: &ImageMetadataFdis,
         lf_group_index: LfGroupIndex,
     ) -> Result<Self> {
+        Self::read_sections(br, fh, lf_global, metadata, lf_group_index).map(|(group, _)| group)
+    }
+
+    /// Parse a group and copy low-resolution channels to the frame.
+    pub fn read_into(
+        br: &mut BitReader<'_>,
+        fh: &FrameHeader,
+        lf_global: &mut LfGlobal,
+        metadata: &ImageMetadataFdis,
+        lf_group_index: LfGroupIndex,
+    ) -> Result<Self> {
+        let (group, pixels) = Self::read_sections(br, fh, lf_global, metadata, lf_group_index)?;
+        if let Some(pixels) = pixels {
+            crate::pass_group::paste_modular_group(&pixels, lf_global)?;
+        }
+        Ok(group)
+    }
+
+    fn read_sections(
+        br: &mut BitReader<'_>,
+        fh: &FrameHeader,
+        lf_global: &LfGlobal,
+        metadata: &ImageMetadataFdis,
+        lf_group_index: LfGroupIndex,
+    ) -> Result<(Self, Option<crate::pass_group::ModularGroupPixels>)> {
         let num_lf_groups = fh.num_lf_groups();
         if lf_group_index as u64 >= num_lf_groups {
             return Err(Error::InvalidData(format!(
@@ -611,35 +622,35 @@ impl LfGroup {
             lf_group_height: lf_h,
         };
 
-        // Sub-bitstream order per Table G.3: ModularLfGroup, then (if
-        // VarDCT) LfCoefficients, then (if VarDCT) HfMetadata.
-        // Round-11 supports only the all-channels-fit-GlobalModular
-        // case for ModularLfGroup (= empty channel list). For VarDCT
-        // we then read LfCoefficients. HfMetadata defers (the round-11
-        // test exits early after LfCoefficients).
-        if has_modular_lf_group_channels(lf_global, fh) {
-            return Err(Error::Unsupported(
-                "JXL LfGroup: ModularLfGroup with channels having hshift, vshift both >= 3 not \
-                 yet supported (round 12+)"
-                    .into(),
-            ));
-        }
-
-        let (lf_coeff, hf_meta) = if fh.encoding == Encoding::VarDct {
-            // C.5.3 first sentence: when kUseLfFrame is set, skip C.5.3.
-            const K_USE_LF_FRAME: u64 = crate::frame_header::flags::USE_LF_FRAME;
-            if (fh.flags & K_USE_LF_FRAME) != 0 {
+        // Table G.3 puts ModularLfGroup between the two VarDCT fields.
+        // A large alpha plane can contribute here after Squeeze, even
+        // when its full-resolution residuals are in later pass groups.
+        let lf_coeff = if fh.encoding == Encoding::VarDct {
+            if fh.flags & crate::frame_header::flags::USE_LF_FRAME != 0 {
                 return Err(Error::Unsupported(
-                    "JXL LfGroup: kUseLfFrame flag (LF reused from a separate LFFrame) not yet \
-                     supported (round 13+)"
-                        .into(),
+                    "JXL LfGroup: progressive DC reference".into(),
                 ));
             }
-            let lf = LfCoefficients::read(br, fh, lf_global, lf_w, lf_h, lf_group_index)?;
-            // HfMetadata (G.2.4 / FDIS C.5.4) — round-16 wires nested
-            // transforms (Squeeze / Palette / RCT) inside the 4-channel
-            // modular sub-bitstream per §C.9.4.
-            let hf = HfMetadata::read(
+            Some(LfCoefficients::read(
+                br,
+                fh,
+                lf_global,
+                lf_w,
+                lf_h,
+                lf_group_index,
+            )?)
+        } else {
+            None
+        };
+        let pixels = crate::pass_group::decode_modular_lf_group(
+            br,
+            fh,
+            lf_global,
+            lf_group_index,
+            metadata.bit_depth.bits_per_sample,
+        )?;
+        let hf_meta = if fh.encoding == Encoding::VarDct {
+            Some(HfMetadata::read(
                 br,
                 lf_global,
                 metadata,
@@ -647,43 +658,19 @@ impl LfGroup {
                 lf_h,
                 lf_group_index,
                 num_lf_groups,
-            )?;
-            (Some(lf), Some(hf))
+            )?)
         } else {
-            (None, None)
+            None
         };
-
-        Ok(Self {
-            lf_coeff,
-            mlf_group,
-            hf_meta,
-        })
+        Ok((
+            Self {
+                lf_coeff,
+                mlf_group,
+                hf_meta,
+            },
+            pixels,
+        ))
     }
-}
-
-/// Detect whether the partially-decoded GlobalModular image has any
-/// channel that should land in the ModularLfGroup section (per FDIS
-/// C.5.2: hshift, vshift both >= 3 AND not already decoded in
-/// GlobalModular). Round-11 returns `false` for the small-image case
-/// where every channel fit inside `group_dim` (so no per-LfGroup
-/// channel filtering applies); a future round will extend this to
-/// drive the ModularLfGroup decode.
-fn has_modular_lf_group_channels(lf_global: &LfGlobal, fh: &FrameHeader) -> bool {
-    let group_dim = fh.group_dim();
-    let nb_meta = lf_global.global_modular.nb_meta_channels;
-    for (idx, d) in lf_global.global_modular.image.descs.iter().enumerate() {
-        if idx < nb_meta {
-            continue;
-        }
-        if d.width <= group_dim && d.height <= group_dim {
-            // Already fully decoded in GlobalModular — not eligible.
-            continue;
-        }
-        if d.hshift >= 3 && d.vshift >= 3 {
-            return true;
-        }
-    }
-    false
 }
 
 impl ModularLfGroup {
