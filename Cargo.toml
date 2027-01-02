@@ -9,7 +9,7 @@ repository = "https://github.com/OxideAV/oxideav-jpegxl"
 # repository only.
 exclude = ["/tests", "/fuzz"]
 authors = ["Mark Karpeles"]
-description = "Pure-Rust clean-room JPEG XL (JXL, ISO/IEC 18181) decoder for the oxideav framework: Modular + VarDCT decode paths, the 18181-2 box file format, and byte-exact JPEG bitstream reconstruction from lossless JPEG transcodes."
+description = "Pure-Rust clean-room JPEG XL (JXL, ISO/IEC 18181) encoder and decoder with Modular and VarDCT coding, animation, metadata and original JPEG reconstruction."
 
 readme = "README.md"
 homepage = "https://github.com/OxideAV/oxideav-jpegxl"

@@ -20,15 +20,19 @@ Modular codestreams when lossless (learned MA trees, palettes) and
 VarDCT codestreams in XYB when lossy, with ICC / Exif / XMP carriage
 and animations.
 
-[Engineering notes](ENGINEERING.md) cover encoding decisions, decoder coverage, known mismatches and planar byte layout.
+[Engineering notes](ENGINEERING.md) cover encoding decisions, decoder coverage, format limits and planar byte layout.
 
-Lossless encoding uses Modular. Lossy sRGB encoding uses VarDCT. On some noisy 4:4:4 images, the decoder can reconstruct chroma coefficients one unit off. See [known limitations](ENGINEERING.md#not-yet-implemented).
+For a losslessly recompressed JPEG, use
+`oxideav_jpegxl::jpeg_reconstruct::reconstruct_jpeg(&bytes)?` to recover
+the original file, including its scan structure and metadata. This requires
+a boxed JPEG XL file with a `jbrd` reconstruction box. See
+[format limits](ENGINEERING.md#not-yet-implemented).
 
 ## Standalone use
 
 ```toml
 [dependencies]
-oxideav-jpegxl = { version = "0.0.15", default-features = false }
+oxideav-jpegxl = { version = "0.0", default-features = false }
 ```
 
 ```rust
@@ -64,7 +68,7 @@ Root items: `probe(&[u8]) -> bool`, `info -> ImageInfo`,
 `decode_rgb8 -> RgbImage`, `decode_rgba8 -> RgbaImage`,
 `decode_all -> Vec<Frame>` (+ `decode_all_with`), `decode_from<R: Read>`,
 `encode` / `encode_rgb8` / `encode_rgba8` / `encode_to` /
-`encode_all` (Modular encoder, see *Encoding* below), types
+`encode_all` (see *Encoding* below), types
 `JxlImage`, `Plane`, `ColorInfo`,
 `ColorRange`, `Metadata`, `RgbImage`, `RgbaImage`, `PixelFormat`
 (= `JxlPixelFormat`), `ImageInfo`, `Frame`, `AnimationInfo`,
